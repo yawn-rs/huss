@@ -540,7 +540,7 @@ fn wrapper(vis: &str, name: &str, shape: &Shape, tail: &str, call: &str) -> Stri
         let boxed_name = format!("__yawn_boxed_{name}");
         let boxed_call = if call.starts_with("Self::") { format!("Self::{boxed_name}") } else { boxed_name.clone() };
         return format!(
-            "{vis}fn {name}({params}) -> {shown} {{ if let Some(__p) = {rt}::entry_raw(concat!(module_path!(), {tail:?})) {{ let __f: {sig_ty} = unsafe {{ ::core::mem::transmute::<usize, {sig_ty}>(__p) }}; return __f({args}); }} {boxed_call}({args}) }} #[doc(hidden)] #[allow(dead_code, clippy::all)] fn {boxed_name}({params}) -> {boxed} {{ {boxer}({body}) }} #[doc(hidden)] #[allow(dead_code, clippy::all)] ",
+            "{vis}fn {name}({params}) -> {shown} {{ if let Some(__p) = {rt}::entry_raw(concat!(module_path!(), {tail:?})) {{ let __f: {sig_ty} = unsafe {{ ::core::mem::transmute::<usize, {sig_ty}>(__p) }}; return __f({args}); }} {boxed_call}({args}) }} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] fn {boxed_name}({params}) -> {boxed} {{ {boxer}({body}) }} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] ",
             params = shape.params.join(", "),
             boxed = shape.ret,
             boxer = shape.boxer,
@@ -548,7 +548,7 @@ fn wrapper(vis: &str, name: &str, shape: &Shape, tail: &str, call: &str) -> Stri
         );
     }
     format!(
-        "{vis}fn {name}({params}) -> {ret} {{ if let Some(__p) = {rt}::entry_raw(concat!(module_path!(), {tail:?})) {{ let __f: {sig_ty} = unsafe {{ ::core::mem::transmute::<usize, {sig_ty}>(__p) }}; return __f({args}); }} {body} }} #[doc(hidden)] #[allow(dead_code, clippy::all)] ",
+        "{vis}fn {name}({params}) -> {ret} {{ if let Some(__p) = {rt}::entry_raw(concat!(module_path!(), {tail:?})) {{ let __f: {sig_ty} = unsafe {{ ::core::mem::transmute::<usize, {sig_ty}>(__p) }}; return __f({args}); }} {body} }} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] ",
         params = shape.params.join(", "),
         ret = shape.ret,
         rt = runtime(),
@@ -567,7 +567,7 @@ fn wrapper_async(vis: &str, name: &str, shape: &Shape, tail: &str, call: &str) -
     let params = shape.params.join(", ");
     let boxed_params = shape.lifetime_params.join(", ");
     format!(
-        "{vis}async fn {name}({params}) -> {ret} {{ if let Some(__p) = {rt}::entry_raw(concat!(module_path!(), {tail:?})) {{ let __f: {sig_ty} = unsafe {{ ::core::mem::transmute::<usize, {sig_ty}>(__p) }}; return {rt}::AssertSend(__f({args})).await; }} {call}({args}).await }} #[doc(hidden)] #[allow(dead_code, clippy::all)] fn __yawn_boxed_{name}{generics}({boxed_params}) -> {boxed} {{ ::std::boxed::Box::pin({call}({args})) }} #[doc(hidden)] #[allow(dead_code, clippy::all)] ",
+        "{vis}async fn {name}({params}) -> {ret} {{ if let Some(__p) = {rt}::entry_raw(concat!(module_path!(), {tail:?})) {{ let __f: {sig_ty} = unsafe {{ ::core::mem::transmute::<usize, {sig_ty}>(__p) }}; return {rt}::AssertSend(__f({args})).await; }} {call}({args}).await }} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] fn __yawn_boxed_{name}{generics}({boxed_params}) -> {boxed} {{ ::std::boxed::Box::pin({call}({args})) }} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] ",
         ret = shape.ret,
         rt = runtime(),
     )
@@ -1200,14 +1200,14 @@ impl Work<'_> {
                 "::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = {ret}> + '__y>>"
             );
             bodies.push_str(&format!(
-                "#[doc(hidden)] #[allow(dead_code, clippy::all)] async fn {body}({}) -> {body_ret} {body_text} #[doc(hidden)] #[allow(dead_code, clippy::all)] fn __yawn_boxed_{both}<'__y>({}) -> {boxed} {{ ::std::boxed::Box::pin(<{owner}>::{body}({args})) }} ",
+                "#[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] async fn {body}({}) -> {body_ret} {body_text} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] fn __yawn_boxed_{both}<'__y>({}) -> {boxed} {{ ::std::boxed::Box::pin(<{owner}>::{body}({args})) }} ",
                 body_params.join(", "),
                 shape.lifetime_params.join(", "),
             ));
             format!("<{owner}>::__yawn_boxed_{both}")
         } else {
             bodies.push_str(&format!(
-                "#[doc(hidden)] #[allow(dead_code, clippy::all)] fn {body}({}) -> {body_ret} {body_text} ",
+                "#[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] fn {body}({}) -> {body_ret} {body_text} ",
                 body_params.join(", "),
             ));
             format!("<{owner}>::{body}")
@@ -1261,7 +1261,7 @@ impl Work<'_> {
                 "::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = {ret}> + '__y>>"
             );
             bodies.push_str(&format!(
-                "#[doc(hidden)] #[allow(dead_code, clippy::all)] async fn {body}{gens}({params}) -> {ret} {} {body_text} #[doc(hidden)] #[allow(dead_code, clippy::all)] fn {boxed_name}{boxed_gens}({}) -> {boxed} {boxed_where} {{ ::std::boxed::Box::pin({call}({args})) }} ",
+                "#[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] async fn {body}{gens}({params}) -> {ret} {} {body_text} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] fn {boxed_name}{boxed_gens}({}) -> {boxed} {boxed_where} {{ ::std::boxed::Box::pin({call}({args})) }} ",
                 shape.where_,
                 shape.lifetime_params.join(", "),
             ));
@@ -1270,7 +1270,7 @@ impl Work<'_> {
             )
         } else {
             bodies.push_str(&format!(
-                "#[doc(hidden)] #[allow(dead_code, clippy::all)] fn {body}{gens}({params}) -> {ret} {} {body_text} ",
+                "#[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] fn {body}{gens}({params}) -> {ret} {} {body_text} ",
                 shape.where_,
             ));
             format!("{{ let __f = {rt}::hot{n}({call}); __f({args}) }}")
@@ -1373,7 +1373,7 @@ impl Work<'_> {
                     shape.ret
                 );
                 format!(
-                    "{vis}async fn {name}{gens}({params}) -> {ret} {where_} {{ if let Some(__f) = {rt}::fwd{n}({prefix}{boxed_name}{turbo}) {{ return {rt}::AssertSend(__f({args})).await; }} {call}({args}).await }} #[doc(hidden)] #[allow(dead_code, clippy::all)] fn {boxed_name}{boxed_gens}({lparams}) -> {boxed} {boxed_where} {{ ::std::boxed::Box::pin({call}({args})) }} #[doc(hidden)] #[allow(dead_code, clippy::all)] ",
+                    "{vis}async fn {name}{gens}({params}) -> {ret} {where_} {{ if let Some(__f) = {rt}::fwd{n}({prefix}{boxed_name}{turbo}) {{ return {rt}::AssertSend(__f({args})).await; }} {call}({args}).await }} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] fn {boxed_name}{boxed_gens}({lparams}) -> {boxed} {boxed_where} {{ ::std::boxed::Box::pin({call}({args})) }} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] ",
                     vis = vis_text(vis),
                     ret = shape.ret,
                     where_ = shape.where_,
@@ -1383,7 +1383,7 @@ impl Work<'_> {
                 if let Some(shown) = &shape.shown_ret {
                     let boxed_name = format!("__yawn_boxed_{name}_{hash}");
                     format!(
-                        "{vis}fn {name}{gens}({params}) -> {shown} {where_} {{ let __f = {rt}::hot{n}({prefix}{boxed_name}{turbo}); __f({args}) }} #[doc(hidden)] #[allow(dead_code, clippy::all)] fn {boxed_name}{gens}({params}) -> {boxed} {where_} {{ {boxer}({call}({args})) }} #[doc(hidden)] #[allow(dead_code, clippy::all)] ",
+                        "{vis}fn {name}{gens}({params}) -> {shown} {where_} {{ let __f = {rt}::hot{n}({prefix}{boxed_name}{turbo}); __f({args}) }} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] fn {boxed_name}{gens}({params}) -> {boxed} {where_} {{ {boxer}({call}({args})) }} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] ",
                         vis = vis_text(vis),
                         boxed = shape.ret,
                         boxer = shape.boxer,
@@ -1391,7 +1391,7 @@ impl Work<'_> {
                     )
                 } else {
                     format!(
-                        "{vis}fn {name}{gens}({params}) -> {ret} {where_} {{ let __f = {rt}::hot{n}({call}); __f({args}) }} #[doc(hidden)] #[allow(dead_code, clippy::all)] ",
+                        "{vis}fn {name}{gens}({params}) -> {ret} {where_} {{ let __f = {rt}::hot{n}({call}); __f({args}) }} #[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] ",
                         vis = vis_text(vis),
                         ret = shape.ret,
                         where_ = shape.where_,
@@ -1472,8 +1472,8 @@ impl Work<'_> {
             w
         } else {
             w.replace(
-                "#[doc(hidden)] #[allow(dead_code, clippy::all)] ",
-                &format!("{cfg}#[doc(hidden)] #[allow(dead_code, clippy::all)] "),
+                "#[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] ",
+                &format!("{cfg}#[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] "),
             )
         };
         self.edits.push(Edit { at: begin, end: begin, text: w });
@@ -1685,7 +1685,7 @@ pub fn transform(text: &str, source_dir: &Path, unit: &str) -> Option<String> {
                         at: end,
                         end,
                         text: format!(
-                            "\n#[doc(hidden)] #[allow(dead_code, clippy::all)] {header} {{ {bodies} }}\n"
+                            "\n#[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] {header} {{ {bodies} }}\n"
                         ),
                     });
                 }
@@ -2064,7 +2064,7 @@ fn finish(work: Work<'_>, unit: &str) -> Option<String> {
         out.push('\n');
     }
     out.push_str(&format!(
-        "#[doc(hidden)] #[allow(dead_code, clippy::all)] #[unsafe(no_mangle)] pub extern \"C\" fn {registrar}() {{ {calls} }}\n"
+        "#[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] #[unsafe(no_mangle)] pub extern \"C\" fn {registrar}() {{ {calls} }}\n"
     ));
     out.push_str(&format!(
         "#[cfg(target_os = \"linux\")] #[allow(non_upper_case_globals)] #[used] #[unsafe(link_section = \".init_array\")] static __YAWN_FNS_{ident}: extern \"C\" fn() = {registrar};\n"
@@ -2138,6 +2138,8 @@ impl fmt::Display for Entry {
         assert!(after.len() > before.len());
         assert!(out.contains("__yawn_body_add"));
         assert!(out.contains("__yawn_body_new"));
+        // bodies carry the type's name, `__yawn_body_Entry_fmt` and the like, so they're not snake case
+        assert!(!out.contains("#[allow(dead_code, clippy::all)]"), "{out}");
         assert!(!out.contains("__yawn_body_generic"));
         assert!(!out.contains("__yawn_body_later"));
         assert!(!out.contains("__yawn_body_fmt"));
