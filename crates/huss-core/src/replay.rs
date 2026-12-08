@@ -559,6 +559,9 @@ impl Lane {
 
     /// The rustc command of a crate of the workspace, as cargo last ran it
     pub fn recorded(&mut self, crate_name: &str) -> Option<Recorded> {
+        if self.manifests_changed() {
+            return None;
+        }
         self.learn();
         let prefix = format!("{crate_name}-");
         let mut found: Vec<&Cmd> =
@@ -578,8 +581,17 @@ impl Lane {
         found.first().copied().map(Recorded::from)
     }
 
+    /// The manifests are not the ones the recorded commands were made for: their `--extern`s and
+    /// sources may be out of date, and only a cargo run (see `try_run`) brings them up to date
+    fn manifests_changed(&self) -> bool {
+        self.stamp != manifest_stamp(&self.root)
+    }
+
     /// The command that links the server binary
     pub fn recorded_bin(&mut self, crate_name: &str) -> Option<Recorded> {
+        if self.manifests_changed() {
+            return None;
+        }
         self.learn();
         let prefix = format!("{crate_name}-");
         self.cmds
@@ -594,6 +606,9 @@ impl Lane {
 
     /// The command that links the client module
     pub fn recorded_root(&mut self) -> Option<Recorded> {
+        if self.manifests_changed() {
+            return None;
+        }
         self.learn();
         self.cmds
             .values()
