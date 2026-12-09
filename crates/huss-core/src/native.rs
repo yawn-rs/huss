@@ -356,5 +356,6 @@ pub fn native_argv(rec: &Recorded, out: &Path, incr: &Path, emit: &str) -> Vec<S
     if emit == "--emit=metadata" {
         argv.extend(["-Z".into(), "always-encode-mir=yes".into()]);
     }
+    argv.extend(["-Z".into(), "share-generics=n".into()]);
     argv
 }
