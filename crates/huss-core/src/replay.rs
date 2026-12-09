@@ -624,6 +624,8 @@ impl Lane {
 
     pub fn complete(&mut self) {
         self.complete = true;
+        // cargo may have written the lockfile while it ran: the commands are those of the manifests as they are now
+        self.stamp = manifest_stamp(&self.root);
         if self.stamp != 0 {
             let _ = std::fs::write(self.log.with_extension("stamp"), self.stamp.to_string());
         }
