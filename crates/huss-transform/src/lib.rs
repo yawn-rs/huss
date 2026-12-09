@@ -271,6 +271,27 @@ fn borrows(ts: proc_macro2::TokenStream) -> bool {
 
 /// Whether a function has instances that other crates may make: type or const parameters, a
 /// `where` clause, or an argument of type `impl Trait` (lifetimes alone make no instances)
+fn replace_self(text: &str, owner: &str) -> String {
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if text[i..].starts_with("Self")
+            && (i == 0 || !word(b[i - 1]))
+            && (i + 4 >= b.len() || !word(b[i + 4]))
+        {
+            out.push_str(owner);
+            i += 4;
+        } else {
+            let c = text[i..].chars().next().unwrap_or(' ');
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
 fn has_instances(sig: &syn::Signature, impl_generic: bool) -> bool {
     impl_generic
         || sig.generics.where_clause.is_some()
@@ -424,6 +445,11 @@ fn shape(
                         ("mut self".to_string(), owner.to_string())
                     }
                     (syn::ReceiverKind::Value, None) => ("self".to_string(), owner.to_string()),
+                    (syn::ReceiverKind::Typed(_, t), _) => {
+                        let shown = t.to_token_stream().to_string();
+                        let m = if r.mutability.is_some() { "mut " } else { "" };
+                        (format!("{m}self: {shown}"), replace_self(&shown, owner))
+                    }
                     _ => return None,
                 };
                 out.receiver = Some(decl.clone());
@@ -931,6 +957,10 @@ struct Work<'a> {
     /// signature that moves to an inherent method is still understood
     assoc: Vec<String>,
     trait_path: String,
+    /// The inline modules the function being looked at is in, as a path (`logic`, `a::b`)
+    prefix: String,
+    /// The `#[cfg]` of those modules
+    mod_cfg: String,
 }
 
 /// The block of a body that moves to an inherent method, with the trait it was written in brought
@@ -1137,6 +1167,13 @@ fn item_range(text: &str, starts: &[usize], item: &syn::Item) -> Option<(usize, 
 }
 
 impl Work<'_> {
+    /// Whether the function, or a module around it, is only there for the server, where an `async fn`
+    /// can be boxed as `Send` as the handlers are
+    fn server_only(&self, own: &str) -> bool {
+        let cfg = format!("{}{own}", self.mod_cfg);
+        cfg.contains("not") && cfg.contains("wasm32")
+    }
+
     fn is_excluded(&self, name: &str) -> bool {
         excluded(name) || excluded(&format!("{}|{name}", self.unit_path))
     }
@@ -1326,7 +1363,7 @@ impl Work<'_> {
         let shape = shape(
             sig,
             self_ty,
-            (self.handlers && handler && is_async) || (generic && is_async),
+            ((self.handlers || self.server_only(&cfg)) && handler && is_async) || (generic && is_async),
             command,
             generic,
         )?;
@@ -1432,8 +1469,9 @@ impl Work<'_> {
         let vis_prefix = if hot_pub {
             self.sigs.push(format!("{name}#{sig_hash}"));
             format!(
-                "#[unsafe(export_name = \"__yawn_pub_{}_{name}_{sig_hash}\")] {}",
+                "#[unsafe(export_name = \"__yawn_pub_{}_{}{name}_{sig_hash}\")] {}",
                 self.unit,
+                if self.prefix.is_empty() { String::new() } else { format!("{}_", self.prefix.replace("::", "_")) },
                 vis_text(vis)
             )
         } else {
@@ -1483,8 +1521,42 @@ impl Work<'_> {
         } else {
             self.skeleton.push((open + 1, close.saturating_sub(1)));
         }
-        self.registered.push(Registered { key: key_tail, target, cfg });
+        let (key_tail, target) = if self.prefix.is_empty() {
+            (key_tail, target)
+        } else {
+            (format!("::{}{key_tail}", self.prefix), format!("{}::{target}", self.prefix))
+        };
+        self.registered.push(Registered { key: key_tail, target, cfg: format!("{}{cfg}", self.mod_cfg) });
         Some(())
+    }
+
+    /// The plain functions of an inline module: they are replaceable too, registered under the path
+    /// of the module
+    fn module(&mut self, m: &syn::ItemMod) {
+        let Some((_, items)) = &m.content else { return };
+        if !m.attrs.iter().all(|a| plain_attr(a) || is_cfg(a)) {
+            return;
+        }
+        let cfg: String = m
+            .attrs
+            .iter()
+            .filter(|a| is_cfg(a))
+            .map(|a| format!("{} ", a.to_token_stream()))
+            .collect();
+        let saved = (self.prefix.clone(), self.mod_cfg.clone());
+        let name = m.ident.to_string();
+        self.prefix = if self.prefix.is_empty() { name } else { format!("{}::{name}", self.prefix) };
+        self.mod_cfg.push_str(&cfg);
+        for item in items {
+            match item {
+                syn::Item::Fn(f) => {
+                    self.function(&f.vis, &f.sig, &f.block, &f.attrs, None);
+                }
+                syn::Item::Mod(inner) => self.module(inner),
+                _ => {}
+            }
+        }
+        (self.prefix, self.mod_cfg) = saved;
     }
 }
 
@@ -1553,7 +1625,441 @@ fn has_path_attr(text: &str) -> bool {
 /// eligible functions made replaceable. `None` when the file uses something the mirror cannot
 /// keep working (a computed include, a `#[path]`). `unit` names the file, so that the function that
 /// registers its replacements has a name of its own.
+/// A hash of what the browser's build of a module is made of: every item but those that are only
+/// there for the server (`#[cfg(not(target_arch = "wasm32"))]`). It does not change when only the
+/// server's code does. `None` when the text does not parse
+pub fn wasm_view(text: &str) -> Option<u64> {
+    fn server_only(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(|a| {
+            a.path().is_ident("cfg") && {
+                let t = a.to_token_stream().to_string();
+                t.contains("not") && t.contains("wasm32")
+            }
+        })
+    }
+    fn walk(items: &[syn::Item], h: &mut std::collections::hash_map::DefaultHasher) {
+        for item in items {
+            let attrs: &[syn::Attribute] = match item {
+                syn::Item::Fn(i) => &i.attrs,
+                syn::Item::Mod(i) => &i.attrs,
+                syn::Item::Struct(i) => &i.attrs,
+                syn::Item::Enum(i) => &i.attrs,
+                syn::Item::Impl(i) => &i.attrs,
+                syn::Item::Static(i) => &i.attrs,
+                syn::Item::Const(i) => &i.attrs,
+                syn::Item::Use(i) => &i.attrs,
+                syn::Item::Type(i) => &i.attrs,
+                syn::Item::Trait(i) => &i.attrs,
+                _ => &[],
+            };
+            if server_only(attrs) {
+                continue;
+            }
+            match item {
+                syn::Item::Mod(m) if m.content.is_some() => {
+                    std::hash::Hash::hash(&m.ident.to_string(), h);
+                    walk(&m.content.as_ref().map(|(_, i)| i.as_slice()).unwrap_or(&[]), h);
+                }
+                _ => std::hash::Hash::hash(&item.to_token_stream().to_string(), h),
+            }
+        }
+    }
+    let file = syn::parse_file(text).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    walk(&file.items, &mut h);
+    Some(std::hash::Hasher::finish(&h))
+}
+
+/// Whether [`transform`] makes every item of a module public, so that a library built later against
+/// the compiled crate can use what the module keeps private
+pub static PUBLICIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `text` with every module-level item, field and inherent method made `pub` (visibility only:
+/// nothing else moves, so the lines stay where they were)
+pub fn publicize(text: &str) -> String {
+    let Ok(file) = syn::parse_file(text) else { return text.to_string() };
+    let starts = line_starts(text);
+    let mut edits: Vec<Edit> = Vec::new();
+    publicize_items(text, &starts, &file.items, &mut edits);
+    edits.sort_by_key(|e| (e.at, e.end));
+    let mut out = String::with_capacity(text.len() + edits.len() * 4);
+    let mut at = 0;
+    for e in edits {
+        if e.at < at {
+            continue;
+        }
+        out.push_str(&text[at..e.at]);
+        out.push_str(&e.text);
+        at = e.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn publicize_one(
+    text: &str,
+    starts: &[usize],
+    vis: &syn::Visibility,
+    whole: proc_macro2::TokenStream,
+    edits: &mut Vec<Edit>,
+) {
+    let mut tokens = whole.into_iter().peekable();
+    while matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '#') {
+        tokens.next();
+        tokens.next();
+    }
+    let Some(first) = tokens.next() else { return };
+    match vis {
+        syn::Visibility::Public(_) => {}
+        syn::Visibility::Inherited => {
+            if let Some(at) = span_start(text, starts, first.span()) {
+                edits.push(Edit { at, end: at, text: "pub ".into() });
+            }
+        }
+        _ => {
+            let last = tokens.next().unwrap_or_else(|| first.clone());
+            if let (Some(at), Some(end)) =
+                (span_start(text, starts, first.span()), span_end(text, starts, last.span()))
+            {
+                edits.push(Edit { at, end, text: "pub".into() });
+            }
+        }
+    }
+}
+
+fn publicize_fields(text: &str, starts: &[usize], fields: &syn::Fields, edits: &mut Vec<Edit>) {
+    for field in fields.iter() {
+        publicize_one(text, starts, &field.vis, field.to_token_stream(), edits);
+    }
+}
+
+fn publicize_items(text: &str, starts: &[usize], items: &[syn::Item], edits: &mut Vec<Edit>) {
+    for item in items {
+        match item {
+            syn::Item::Fn(f) => publicize_one(text, starts, &f.vis, item.to_token_stream(), edits),
+            syn::Item::Const(c) => publicize_one(text, starts, &c.vis, item.to_token_stream(), edits),
+            syn::Item::Static(c) => publicize_one(text, starts, &c.vis, item.to_token_stream(), edits),
+            syn::Item::Type(c) => publicize_one(text, starts, &c.vis, item.to_token_stream(), edits),
+            syn::Item::Trait(c) => publicize_one(text, starts, &c.vis, item.to_token_stream(), edits),
+            syn::Item::Struct(c) => {
+                publicize_one(text, starts, &c.vis, item.to_token_stream(), edits);
+                publicize_fields(text, starts, &c.fields, edits);
+            }
+            syn::Item::Union(c) => publicize_one(text, starts, &c.vis, item.to_token_stream(), edits),
+            syn::Item::Enum(c) => publicize_one(text, starts, &c.vis, item.to_token_stream(), edits),
+            syn::Item::Mod(m) => {
+                publicize_one(text, starts, &m.vis, item.to_token_stream(), edits);
+                if let Some((_, inner)) = &m.content {
+                    publicize_items(text, starts, inner, edits);
+                }
+            }
+            syn::Item::Impl(i) if i.trait_.is_none() => {
+                for member in &i.items {
+                    match member {
+                        syn::ImplItem::Fn(f) => {
+                            publicize_one(text, starts, &f.vis, member.to_token_stream(), edits)
+                        }
+                        syn::ImplItem::Const(c) => {
+                            publicize_one(text, starts, &c.vis, member.to_token_stream(), edits)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a library that only replaces the bodies of a transformed module needs of the module's text:
+/// its `use` lines, the functions that hold the bodies, and the registration of them, with the
+/// inline modules around the bodies kept (each opens with a glob of what the module has in the
+/// crate it came from: `{HOME}` stands for the path of the file's module there). The bodies of
+/// methods become functions of their own, taking the receiver as the first argument, since a
+/// library cannot add methods to a type of another crate. `None` for what cannot be done that way
+/// (a generic impl, a receiver with a type of its own)
+pub fn patch_parts(text: &str) -> Option<String> {
+    let file = syn::parse_file(text).ok()?;
+    let starts = line_starts(text);
+    let mut register: Option<&syn::ItemFn> = None;
+    for item in &file.items {
+        if let syn::Item::Fn(f) = item
+            && f.sig.ident.to_string().starts_with("__yawn_register_fns_")
+        {
+            register = Some(f);
+        }
+    }
+    let mut all: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> =
+        Default::default();
+    for item in &file.items {
+        if let syn::Item::Impl(i) = item
+            && i.trait_.is_none()
+        {
+            let ty = i.self_ty.to_token_stream().to_string();
+            for member in &i.items {
+                if let syn::ImplItem::Fn(f) = member
+                    && patch_method(&f.sig.ident.to_string())
+                {
+                    if !i.generics.params.is_empty() || i.generics.where_clause.is_some() {
+                        return None;
+                    }
+                    let name = f.sig.ident.to_string();
+                    let free = format!("__patch_{}_{name}", patch_sanitize(&ty));
+                    all.entry(ty.clone()).or_default().insert(name, free);
+                }
+            }
+        }
+    }
+    let mut targets: Vec<String> = Vec::new();
+    let mut registered = String::new();
+    if let Some(register) = register {
+        for stmt in &register.block.stmts {
+            let syn::Stmt::Expr(syn::Expr::Call(call), _) = stmt else { return None };
+            let mut args = call.args.iter();
+            let key = args.next()?;
+            let mut target = args.next()?;
+            while let syn::Expr::Cast(c) = target {
+                target = &c.expr;
+            }
+            let syn::Expr::Path(p) = target else { return None };
+            let mut last = None;
+            for seg in &p.path.segments {
+                if !seg.arguments.is_none()
+                    || matches!(seg.ident.to_string().as_str(), "Self" | "crate" | "super" | "self")
+                {
+                    return None;
+                }
+                last = Some(seg.ident.to_string());
+            }
+            let last = last?;
+            let shown = match &p.qself {
+                Some(q) => {
+                    let ty = q.ty.to_token_stream().to_string();
+                    all.get(&ty)?.get(&last)?.clone()
+                }
+                None => {
+                    targets.push(last);
+                    p.path.to_token_stream().to_string()
+                }
+            };
+            let attrs: String = call.attrs.iter().map(|a| format!("{} ", a.to_token_stream())).collect();
+            registered.push_str(&format!(
+                "{attrs}{}({}, {shown} as *const () as usize);\n",
+                call.func.to_token_stream(),
+                key.to_token_stream()
+            ));
+        }
+    }
+    let (mut out, _) = patch_items(text, &starts, &file.items, &[], &targets, &all)?;
+    if let Some(register) = register {
+        let attrs: String = register.attrs.iter().map(|a| format!("{} ", a.to_token_stream())).collect();
+        out.push_str(&format!(
+            "{attrs}pub extern \"C\" fn {}() {{\n{registered}}}\n",
+            register.sig.ident
+        ));
+    }
+    Some(out)
+}
+
+fn patch_method(name: &str) -> bool {
+    name == "__yawn_body"
+        || name == "__yawn_register"
+        || name.starts_with("__yawn_body_")
+        || name.starts_with("__yawn_boxed_")
+}
+
+fn patch_sanitize(s: &str) -> String {
+    s.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect()
+}
+
+type PatchNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+fn is_colons(tokens: &[TokenTree], at: usize) -> bool {
+    matches!((tokens.get(at), tokens.get(at + 1)),
+        (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
+            if a.as_char() == ':' && b.as_char() == ':' && a.spacing() == proc_macro2::Spacing::Joint)
+}
+
+/// The tokens of a method turned into those of a function: `self` is `__self`, `Self` is the type,
+/// and a path to a method that became a function is the function
+fn patch_rewrite(
+    ts: proc_macro2::TokenStream,
+    ty: Option<&proc_macro2::TokenStream>,
+    all: &PatchNames,
+) -> proc_macro2::TokenStream {
+    let tokens: Vec<TokenTree> = ts.into_iter().collect();
+    let own = ty.and_then(|t| all.get(&t.to_string()));
+    let mut out: Vec<TokenTree> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Group(g) => {
+                let mut inner = proc_macro2::Group::new(g.delimiter(), patch_rewrite(g.stream(), ty, all));
+                inner.set_span(g.span());
+                out.push(TokenTree::Group(inner));
+            }
+            TokenTree::Ident(id) if id == "self" && !is_colons(&tokens, i + 1) => {
+                out.push(TokenTree::Ident(proc_macro2::Ident::new("__self", id.span())));
+            }
+            TokenTree::Ident(id) if id == "Self" => {
+                if is_colons(&tokens, i + 1)
+                    && let Some(TokenTree::Ident(m)) = tokens.get(i + 3)
+                    && let Some(free) = own.and_then(|o| o.get(&m.to_string()))
+                {
+                    out.push(TokenTree::Ident(proc_macro2::Ident::new(free, id.span())));
+                    i += 4;
+                    continue;
+                }
+                match ty {
+                    Some(t) => out.extend(t.clone()),
+                    None => out.push(tokens[i].clone()),
+                }
+            }
+            TokenTree::Ident(id) if is_colons(&tokens, i + 1) => {
+                if let Some(TokenTree::Ident(m)) = tokens.get(i + 3)
+                    && let Some(free) = all.get(&id.to_string()).and_then(|o| o.get(&m.to_string()))
+                {
+                    out.push(TokenTree::Ident(proc_macro2::Ident::new(free, id.span())));
+                    i += 4;
+                    continue;
+                }
+                out.push(tokens[i].clone());
+            }
+            other => out.push(other.clone()),
+        }
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+fn patch_function(f: &syn::ImplItemFn, ty: &syn::Type, free: &str, all: &PatchNames) -> Option<String> {
+    let sig = &f.sig;
+    let mut params: Vec<proc_macro2::TokenStream> = Vec::new();
+    for arg in &sig.inputs {
+        match arg {
+            syn::FnArg::Receiver(r) => {
+                let m = r.mutability.map(|_| quote::quote!(mut));
+                let param = match &r.kind {
+                    syn::ReceiverKind::Reference(_, lifetime, refmut) => {
+                        let lt = lifetime.as_ref().map(|l| quote::quote!(#l));
+                        let rm = refmut.map(|_| quote::quote!(mut));
+                        quote::quote!(__self: & #lt #rm #ty)
+                    }
+                    syn::ReceiverKind::Value => quote::quote!(#m __self: #ty),
+                    syn::ReceiverKind::Typed(_, t) => quote::quote!(#m __self: #t),
+                    _ => return None,
+                };
+                params.push(param);
+            }
+            other => params.push(other.to_token_stream()),
+        }
+    }
+    let name = proc_macro2::Ident::new(free, proc_macro2::Span::call_site());
+    let (asyncness, generics, output, block) = (&sig.asyncness, &sig.generics, &sig.output, &f.block);
+    let where_clause = &sig.generics.where_clause;
+    let ts = quote::quote! {
+        #[allow(warnings)] pub #asyncness fn #name #generics ( #(#params),* ) #output #where_clause #block
+    };
+    let ty_tokens = ty.to_token_stream();
+    Some(patch_rewrite(ts, Some(&ty_tokens), all).to_string())
+}
+
+fn patch_items(
+    text: &str,
+    starts: &[usize],
+    items: &[syn::Item],
+    path: &[String],
+    targets: &[String],
+    all: &PatchNames,
+) -> Option<(String, bool)> {
+    let mut out = String::new();
+    let mut any = false;
+    for item in items {
+        let keep = match item {
+            syn::Item::Use(_) => true,
+            syn::Item::Fn(f) => {
+                let name = f.sig.ident.to_string();
+                let hot = targets.contains(&name)
+                    || name.starts_with("__yawn_body_")
+                    || name.starts_with("__yawn_boxed_");
+                any |= hot;
+                hot
+            }
+            syn::Item::Static(s) => {
+                let name = s.ident.to_string();
+                if name.starts_with("__YAWN_REGISTER") {
+                    let attrs: String = s.attrs.iter().map(|a| format!("{} ", a.to_token_stream())).collect();
+                    let rest = patch_rewrite(
+                        {
+                            let mut c = s.clone();
+                            c.attrs.clear();
+                            c.to_token_stream()
+                        },
+                        None,
+                        all,
+                    );
+                    out.push_str(&format!("{attrs}{rest}\n"));
+                    any = true;
+                }
+                name.starts_with("__YAWN_FNS")
+            }
+            syn::Item::Impl(i) if i.trait_.is_none() && path.is_empty() => {
+                for member in &i.items {
+                    if let syn::ImplItem::Fn(f) = member {
+                        let name = f.sig.ident.to_string();
+                        if patch_method(&name) {
+                            let ty = i.self_ty.to_token_stream().to_string();
+                            let free = all.get(&ty)?.get(&name)?;
+                            out.push_str(&patch_function(f, &i.self_ty, free, all)?);
+                            out.push('\n');
+                            any = true;
+                        }
+                    }
+                }
+                false
+            }
+            syn::Item::Mod(m) => {
+                let Some((_, inner)) = &m.content else { continue };
+                let mut inner_path = path.to_vec();
+                inner_path.push(m.ident.to_string());
+                let (body, hot) = patch_items(text, starts, inner, &inner_path, targets, all)?;
+                if hot {
+                    any = true;
+                    let attrs: String = m
+                        .attrs
+                        .iter()
+                        .filter(|a| matches!(a.style, syn::AttrStyle::Outer))
+                        .map(|a| format!("{} ", a.to_token_stream()))
+                        .collect();
+                    let name = m.ident.to_string();
+                    let home = inner_path.join("::");
+                    out.push_str(&format!(
+                        "{attrs}pub mod {name} {{\npub use {{HOME}}::{home}::*;\n{body}}}\n"
+                    ));
+                }
+                false
+            }
+            _ => false,
+        };
+        if keep {
+            let (a, b) = item_range(text, starts, item)?;
+            out.push_str(&text[a..b]);
+            out.push('\n');
+        }
+    }
+    Some((out, any))
+}
+
 pub fn transform(text: &str, source_dir: &Path, unit: &str) -> Option<String> {
+    let out = transform_unpublic(text, source_dir, unit)?;
+    if PUBLICIZE.load(std::sync::atomic::Ordering::Relaxed) {
+        Some(publicize(&out))
+    } else {
+        Some(out)
+    }
+}
+
+fn transform_unpublic(text: &str, source_dir: &Path, unit: &str) -> Option<String> {
     // a byte order mark is only allowed first, where the replacements are not put
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if has_path_attr(text) {
@@ -1584,6 +2090,8 @@ pub fn transform(text: &str, source_dir: &Path, unit: &str) -> Option<String> {
         impl_generic: false,
         assoc: Vec::new(),
         trait_path: String::new(),
+        prefix: String::new(),
+        mod_cfg: String::new(),
     };
     for item in &file.items {
         let private_use =
@@ -1603,6 +2111,7 @@ pub fn transform(text: &str, source_dir: &Path, unit: &str) -> Option<String> {
             syn::Item::Fn(f) => {
                 work.function(&f.vis, &f.sig, &f.block, &f.attrs, None);
             }
+            syn::Item::Mod(m) => work.module(m),
             syn::Item::Impl(i)
                 if i.trait_.is_none()
                     && (GENERICS.load(std::sync::atomic::Ordering::Relaxed)
@@ -2152,6 +2661,16 @@ impl fmt::Display for Entry {
     }
 
     #[test]
+    fn publicize_opens_everything() {
+        let text = "const A: u32 = 1;\npub(crate) fn f() {}\n#[derive(Debug)]\nstruct S { a: u32, pub b: u32 }\nstruct T(u32);\nimpl S { fn m(&self) {} pub fn n() {} }\nimpl Drop for S { fn drop(&mut self) {} }\nmod inner { static X: u8 = 0; async fn g() {} }\nuse std::fmt;\n";
+        let out = publicize(text);
+        assert_eq!(
+            out,
+            "pub const A: u32 = 1;\npub fn f() {}\n#[derive(Debug)]\npub struct S { pub a: u32, pub b: u32 }\npub struct T(pub u32);\nimpl S { pub fn m(&self) {} pub fn n() {} }\nimpl Drop for S { fn drop(&mut self) {} }\npub mod inner { pub static X: u8 = 0; pub async fn g() {} }\nuse std::fmt;\n"
+        );
+    }
+
+    #[test]
     fn a_public_function_can_change_its_signature_without_changing_the_skeleton() {
         let text = "pub fn shown() -> u32 { helper(1) }\nfn helper(x: u32) -> u32 { x + 1 }\npub struct S(u32);\n";
         let last = |t: &str| t.lines().last().unwrap().to_string();
@@ -2208,5 +2727,16 @@ impl fmt::Display for Entry {
             transform(&format!("use std::fmt::Write as _;\n{SAMPLE}"), Path::new("/p/src"), "m")
                 .unwrap();
         assert_eq!(tail(&a), tail(&b));
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    #[test]
+    fn typed_receiver_becomes_a_parameter() {
+        let src = "struct A; impl A { fn f(self: Box<Self>) -> u8 { 1 } }\n";
+        let out = crate::transform(src, std::path::Path::new("."), "t").unwrap();
+        let out = super::patch_parts(&out).unwrap();
+        assert!(out.contains("__self : Box < A >"), "{out}");
     }
 }
