@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 mod analyze;
+pub mod profile;
 mod generate;
 pub use generate::*;
 pub use analyze::*;

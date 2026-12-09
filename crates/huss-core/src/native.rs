@@ -195,7 +195,7 @@ impl Native {
         let t_all = std::time::Instant::now();
         let known = self.app_statics();
         if std::env::var_os("YAWN_PROFILE").is_some() {
-            eprintln!("SIDE-PROF {key} app_statics {:?}", t_all.elapsed());
+            huss_split::profile::push(format!("SIDE-PROF {key} app_statics {:?}", t_all.elapsed()));
         }
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).map_err(|e| fallback(&e.to_string()))?;
@@ -235,7 +235,7 @@ impl Native {
             objects.push(stubs);
         }
         if std::env::var_os("YAWN_PROFILE").is_some() {
-            eprintln!("SIDE-PROF {key} before-link {:?} (stubs {:?})", t_all.elapsed(), t_stubs.elapsed());
+            huss_split::profile::push(format!("SIDE-PROF {key} before-link {:?} (stubs {:?})", t_all.elapsed(), t_stubs.elapsed()));
         }
         self.version += 1;
         let out = work.join(format!("{}.{}.so", key, self.version));
@@ -268,7 +268,7 @@ impl Native {
             linked = link(None).map_err(|e| fallback(&e.to_string()))?;
         }
         if std::env::var_os("YAWN_PROFILE").is_some() {
-            eprintln!("SIDE-PROF {} so-link {:?} ({})", key, t.elapsed(), fast.unwrap_or("cc"));
+            huss_split::profile::push(format!("SIDE-PROF {} so-link {:?} ({})", key, t.elapsed(), fast.unwrap_or("cc")));
         }
         if std::env::var_os("HUSS_KEEP_OBJECTS").is_none() {
             let _ = std::fs::remove_dir_all(&tmp);
@@ -320,7 +320,7 @@ pub fn rustc_emit(
     let ok = replay::run_recorded(&argv, &rec.env, &rec.cwd, kill, on)
         .map_err(|e| fallback(&e.to_string()))?;
     if std::env::var_os("YAWN_PROFILE").is_some() {
-        eprintln!("SIDE-PROF {} native-rustc {:?}", dir, t.elapsed());
+        huss_split::profile::push(format!("SIDE-PROF {} native-rustc {:?}", dir, t.elapsed()));
     }
     if !ok {
         return Err(SideError::Failed);

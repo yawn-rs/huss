@@ -479,7 +479,7 @@ pub fn regenerate(
     let t = std::time::Instant::now();
     let module = huss_split::load(root)?;
     if prof {
-        eprintln!("SIDE-PROF regenerate load {:?}", t.elapsed());
+        huss_split::profile::push(format!("SIDE-PROF regenerate load {:?}", t.elapsed()));
     }
     if huss_split::has_macro_use(&module) {
         return Err("the crate takes macros by `#[macro_use]`".into());
@@ -492,7 +492,7 @@ pub fn regenerate(
         })
     });
     if prof {
-        eprintln!("SIDE-PROF regenerate digests {:?} (unmoved: {unmoved})", t.elapsed());
+        huss_split::profile::push(format!("SIDE-PROF regenerate digests {:?} (unmoved: {unmoved})", t.elapsed()));
     }
     let bin = is_bin(hot, pkg);
     let crate_name = pkg.replace('-', "_");
@@ -500,7 +500,7 @@ pub fn regenerate(
     if unmoved {
         huss_split::refresh(&module, &out)?;
         if prof {
-            eprintln!("SIDE-PROF regenerate refresh {:?}", t.elapsed());
+            huss_split::profile::push(format!("SIDE-PROF regenerate refresh {:?}", t.elapsed()));
         }
         return Ok(before.to_vec());
     }
@@ -514,11 +514,11 @@ pub fn regenerate(
     } else {
         let analysis = huss_split::analyze(&module, threshold());
         if prof {
-            eprintln!("SIDE-PROF regenerate analyze {:?}", t.elapsed());
+            huss_split::profile::push(format!("SIDE-PROF regenerate analyze {:?}", t.elapsed()));
         }
         let plan = huss_split::plan(&analysis);
         if prof {
-            eprintln!("SIDE-PROF regenerate plan {:?}", t.elapsed());
+            huss_split::profile::push(format!("SIDE-PROF regenerate plan {:?}", t.elapsed()));
         }
         let same = CUTS.with(|c| {
             c.borrow().get(pkg).is_some_and(|cut| {
@@ -534,23 +534,23 @@ pub fn regenerate(
                 }
             });
             if prof {
-                eprintln!("SIDE-PROF regenerate same cut {:?}", t.elapsed());
+                huss_split::profile::push(format!("SIDE-PROF regenerate same cut {:?}", t.elapsed()));
             }
             return Ok(before.to_vec());
         }
         let crates = huss_split::generate(&module, &analysis, &plan, &crate_name, &out, bin)?;
         if prof {
-            eprintln!("SIDE-PROF regenerate generated {:?}", t.elapsed());
+            huss_split::profile::push(format!("SIDE-PROF regenerate generated {:?}", t.elapsed()));
         }
         let digests = merged_digests(pkg, &module, edited);
         if prof {
-            eprintln!("SIDE-PROF regenerate digested {:?}", t.elapsed());
+            huss_split::profile::push(format!("SIDE-PROF regenerate digested {:?}", t.elapsed()));
         }
         CUTS.with(|c| c.borrow_mut().insert(pkg.to_string(), Cut { analysis, plan, digests }));
         crates
     };
     if prof {
-        eprintln!("SIDE-PROF regenerate generate {:?}", t.elapsed());
+        huss_split::profile::push(format!("SIDE-PROF regenerate generate {:?}", t.elapsed()));
     }
     let now: Vec<Part> = crates
         .iter()

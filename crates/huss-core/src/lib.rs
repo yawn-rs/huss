@@ -12,3 +12,5 @@ pub mod native;
 pub mod replay;
 pub mod report;
 pub mod split;
+
+pub use huss_split::profile;

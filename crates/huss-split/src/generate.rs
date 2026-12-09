@@ -650,7 +650,7 @@ pub fn generate(
     let t0 = std::time::Instant::now();
     copy_tree(root, src_root, out, &mut copies, &mut 0)?;
     if std::env::var_os("YAWN_PROFILE").is_some() {
-        eprintln!("SIDE-PROF generate copy_tree {:?}", t0.elapsed());
+        crate::profile::push(format!("SIDE-PROF generate copy_tree {:?}", t0.elapsed()));
     }
     let mut names = Vec::new();
     let mut taken: BTreeSet<String> = BTreeSet::new();
