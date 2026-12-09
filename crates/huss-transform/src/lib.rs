@@ -1658,7 +1658,7 @@ pub fn wasm_view(text: &str) -> Option<u64> {
             match item {
                 syn::Item::Mod(m) if m.content.is_some() => {
                     std::hash::Hash::hash(&m.ident.to_string(), h);
-                    walk(&m.content.as_ref().map(|(_, i)| i.as_slice()).unwrap_or(&[]), h);
+                    walk(m.content.as_ref().map(|(_, i)| i.as_slice()).unwrap_or(&[]), h);
                 }
                 _ => std::hash::Hash::hash(&item.to_token_stream().to_string(), h),
             }
