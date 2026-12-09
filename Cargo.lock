@@ -112,7 +112,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "huss"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clap",
  "huss-core",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "huss-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "huss-runtime",
  "huss-split",
@@ -132,11 +132,11 @@ dependencies = [
 
 [[package]]
 name = "huss-runtime"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "huss-split"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "huss-transform"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "proc-macro2",
  "quote",
