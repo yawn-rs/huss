@@ -361,6 +361,27 @@ pub fn native_argv(rec: &Recorded, out: &Path, incr: &Path, emit: &str) -> Vec<S
     if emit == "--emit=metadata" {
         argv.extend(["-Z".into(), "always-encode-mir=yes".into()]);
     }
-    argv.extend(["-Z".into(), "share-generics=n".into()]);
+    if nightly() {
+        argv.extend(["-Z".into(), "share-generics=n".into()]);
+    }
     argv
+}
+
+/// Whether the compiler takes `-Z` flags: a nightly one, or a stable one told to
+pub fn nightly() -> bool {
+    static NIGHTLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NIGHTLY.get_or_init(|| {
+        if std::env::var_os("RUSTC_BOOTSTRAP").is_some() {
+            return true;
+        }
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        std::process::Command::new(rustc)
+            .arg("-vV")
+            .output()
+            .map(|o| {
+                let text = String::from_utf8_lossy(&o.stdout);
+                text.contains("-nightly") || text.contains("-dev")
+            })
+            .unwrap_or(false)
+    })
 }
