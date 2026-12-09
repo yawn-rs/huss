@@ -47,6 +47,11 @@ impl Native {
         let none = BTreeSet::new();
         self.app_statics();
         let _ = self.stubs(Path::new("."), &none, &none);
+        if let Some(host) = &self.host {
+            while host.index.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
     }
 
     /// The executable the libraries of a swap resolve against
