@@ -160,12 +160,13 @@ pub fn elf_symbols(d: &mut [u8], rewrite: bool, known: Option<&BTreeSet<String>>
                     } else if kind == 1 && !n.starts_with("DW.ref.") {
                         let new_here =
                             n.starts_with("__yawn_s_") && known.is_some_and(|k| !k.contains(&n));
-                        // a tracing callsite is a static of the crate that its other objects
-                        // refer to by a hidden symbol, which the program does not export: a copy
-                        // in the library is as good as the program's (it registers itself)
+                        // a tracing callsite or inventory registry is a static of the crate that
+                        // its other objects refer to by a hidden symbol, which the program does
+                        // not export: a copy in the library is as good as the program's
                         let callsite = n.ends_with("__CALLSITE") || n.ends_with("___CALLSITE");
+                        let inventory_reg = n.contains("9inventory") && n.ends_with("8REGISTRY");
                         scan.writable.insert(n);
-                        if !new_here && !callsite {
+                        if !new_here && !callsite && !inventory_reg {
                             patches.push(at);
                         }
                     }
