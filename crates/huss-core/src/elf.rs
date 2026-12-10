@@ -51,6 +51,12 @@ pub struct Scan {
     /// Mutable statics that have no name to share by
     pub unshareable: bool,
     pub reasons: Vec<String>,
+    /// Names of local/TLS writable statics that cannot be shared with the host
+    pub unshareable_names: BTreeSet<String>,
+    /// Undefined symbols referenced via a relocation incompatible with an `STT_GNU_IFUNC`
+    /// variable stub (anything other than `GOTPCREL`/`GOTPCRELX`/`REX_GOTPCRELX` or
+    /// `R_X86_64_64` with zero addend).
+    pub unsafe_ifunc_refs: BTreeSet<String>,
 }
 
 pub fn is_registration(name: &str) -> bool {
@@ -87,6 +93,15 @@ impl<'a> Elf<'a> {
 
 /// Walks the symbols of a 64 bit ELF object; with `rewrite` the mutable statics become undefined
 pub fn elf_symbols(d: &mut [u8], rewrite: bool, known: Option<&BTreeSet<String>>) -> Option<Scan> {
+    elf_symbols_inner(d, rewrite, known, false)
+}
+
+fn elf_symbols_inner(
+    d: &mut [u8],
+    rewrite: bool,
+    known: Option<&BTreeSet<String>>,
+    keep_global_tls: bool,
+) -> Option<Scan> {
     if d.get(..4)? != b"\x7fELF" || d.get(4) != Some(&2) {
         return None;
     }
@@ -131,6 +146,7 @@ pub fn elf_symbols(d: &mut [u8], rewrite: bool, known: Option<&BTreeSet<String>>
                 if kind == 6 && shndx != 0 {
                     scan.unshareable = true;
                     scan.reasons.push(format!("tls {n}"));
+                    scan.unshareable_names.insert(n.clone());
                 }
                 if shndx != 0
                     && shndx < 0xff00
@@ -140,6 +156,7 @@ pub fn elf_symbols(d: &mut [u8], rewrite: bool, known: Option<&BTreeSet<String>>
                 {
                     scan.unshareable = true;
                     scan.reasons.push(format!("local {} in {}", n, sections[shndx].0));
+                    scan.unshareable_names.insert(n.clone());
                 }
                 continue;
             }
@@ -149,14 +166,29 @@ pub fn elf_symbols(d: &mut [u8], rewrite: bool, known: Option<&BTreeSet<String>>
                 if n.contains("__yawn_b") && kind == 2 {
                     exports.push(at);
                 }
-                scan.defined.insert(n.clone());
                 if shndx < 0xff00 && sections.get(shndx).is_some_and(|s| writable_segment(&s.0)) {
                     if kind == 6
                         || sections[shndx].0.starts_with(".tbss")
                         || sections[shndx].0.starts_with(".tdata")
                     {
+                        // A `GLOBAL`/`WEAK` `STV_DEFAULT` TLS symbol can be unshared to `SHN_UNDEF`
+                        // so `-fPIC` `TLSGD` references bind directly to the host's `.dynsym` TLS
+                        // variable (exported via `elf_writable_vars`). If the host does not export
+                        // it, `stubs()` / post-link validation falls back to a full build.
+                        let vis = *d.get(at + 5)? & 3;
+                        if vis == 0 {
+                            scan.writable.insert(n.clone());
+                            if !keep_global_tls {
+                                scan.undefined.insert(n);
+                                patches.push(at);
+                                continue;
+                            }
+                            scan.defined.insert(n);
+                            continue;
+                        }
                         scan.unshareable = true;
                         scan.reasons.push(format!("tls {n}"));
+                        scan.unshareable_names.insert(n.clone());
                     } else if kind == 1 && !n.starts_with("DW.ref.") {
                         let new_here =
                             n.starts_with("__yawn_s_") && known.is_some_and(|k| !k.contains(&n));
@@ -165,12 +197,13 @@ pub fn elf_symbols(d: &mut [u8], rewrite: bool, known: Option<&BTreeSet<String>>
                         // not export: a copy in the library is as good as the program's
                         let callsite = n.ends_with("__CALLSITE") || n.ends_with("___CALLSITE");
                         let inventory_reg = n.contains("9inventory") && n.ends_with("8REGISTRY");
-                        scan.writable.insert(n);
-                        if !new_here && !callsite && !inventory_reg {
+                        scan.writable.insert(n.clone());
+                        if !new_here && !callsite && !inventory_reg && !keep_global_tls {
                             patches.push(at);
                         }
                     }
                 }
+                scan.defined.insert(n);
             }
         }
     }
@@ -185,7 +218,286 @@ pub fn elf_symbols(d: &mut [u8], rewrite: bool, known: Option<&BTreeSet<String>>
             d[at + 8..at + 24].fill(0);
         }
     }
+    // Check relocations referencing undefined symbols so `stubs()` only uses `STT_GNU_IFUNC`
+    // for variables accessed through GOT slots or zero-addend 64-bit pointers.
+    {
+        let e = Elf { d };
+        for (_, kind, offset, size, link) in sections.iter().filter(|s| s.1 == 4 || s.1 == 9) {
+            let Some(&(_, sym_kind, sym_off, sym_sz, sym_link)) = sections.get(*link) else {
+                continue;
+            };
+            if sym_kind != 2 {
+                continue;
+            }
+            let Some(&(_, _, strtab, _, _)) = sections.get(sym_link) else { continue };
+            let sym_count = sym_sz / 24;
+            let entsize = if *kind == 4 { 24 } else { 16 };
+            for i in 0..size / entsize {
+                let at = offset + i * entsize;
+                let Some(r_info) = e.u64(at + 8) else { continue };
+                let sym_idx = r_info >> 32;
+                let r_type = (r_info & 0xffff_ffff) as u32;
+                if sym_idx == 0 || sym_idx >= sym_count {
+                    continue;
+                }
+                let safe = if *kind == 4 {
+                    let r_addend = d
+                        .get(at + 16..at + 24)
+                        .and_then(|b| b.try_into().ok())
+                        .map(i64::from_le_bytes)
+                        .unwrap_or(1);
+                    matches!(r_type, 9 | 41 | 42) || (r_type == 1 && r_addend == 0)
+                } else {
+                    false
+                };
+                if safe {
+                    continue;
+                }
+                let sat = sym_off + sym_idx * 24;
+                if e.u16(sat + 6) == Some(0)
+                    && let Some(name) = e.u32(sat)
+                    && name != 0
+                {
+                    scan.unsafe_ifunc_refs.insert(e.cstr(strtab + name));
+                }
+            }
+        }
+    }
     Some(scan)
+}
+
+/// Prepares a pulled dependency object for `--gc-sections` in a shared link:
+/// - Any defined non-local function that already exists in `host_funcs` is rewritten to
+///   `SHN_UNDEF` (`STB_GLOBAL` + `STV_DEFAULT`), so the library calls the host's copy (directly
+///   or via `stubs.o`) instead of keeping a duplicate that could drag in private local statics.
+/// - All other defined non-local symbols are marked `STB_WEAK` + `STV_HIDDEN`, so `--gc-sections`
+///   discards unused sections while strong definitions in route objects or `stubs.o` win cleanly.
+/// Only call this on dependency objects without their own private state (after `elf_unshare` has
+/// already unshared any shared statics).
+pub fn elf_hide_defined(d: &mut [u8], host_funcs: &BTreeSet<String>) {
+    if d.get(..4) != Some(b"\x7fELF") || d.get(4) != Some(&2) {
+        return;
+    }
+    let (shoff, shentsize, shnum) = {
+        let e = Elf { d };
+        let (Some(a), Some(b), Some(c)) = (e.u64(0x28), e.u16(0x3a), e.u16(0x3c)) else { return };
+        (a, b, c)
+    };
+    let mut symtabs = Vec::new();
+    let mut undef_patches = Vec::new();
+    let mut hide_patches = Vec::new();
+    {
+        let e = Elf { d };
+        for i in 0..shnum {
+            let h = shoff + i * shentsize;
+            if e.u32(h + 4) == Some(2)
+                && let (Some(off), Some(sz), Some(link)) =
+                    (e.u64(h + 0x18), e.u64(h + 0x20), e.u32(h + 0x28))
+                && let Some(strtab) = e.u64(shoff + link * shentsize + 0x18)
+            {
+                symtabs.push((off, sz, strtab));
+            }
+        }
+        for (off, sz, strtab) in symtabs {
+            for i in 1..sz / 24 {
+                let at = off + i * 24;
+                let Some(&info) = d.get(at + 4) else { continue };
+                let (bind, kind) = (info >> 4, info & 0xf);
+                if bind == 0 {
+                    continue;
+                }
+                let Some(shndx) = e.u16(at + 6) else { continue };
+                if shndx == 0 || shndx >= 0xff00 {
+                    continue;
+                }
+                if matches!(kind, 1 | 2 | 6)
+                    && !host_funcs.is_empty()
+                    && let Some(name) = e.u32(at)
+                    && name != 0
+                    && host_funcs.contains(&e.cstr(strtab + name))
+                {
+                    undef_patches.push(at);
+                } else {
+                    hide_patches.push(at);
+                }
+            }
+        }
+    }
+    for at in undef_patches {
+        if let Some(info_byte) = d.get_mut(at + 4) {
+            *info_byte = (1 << 4) | (*info_byte & 0xf);
+        }
+        if let Some(other) = d.get_mut(at + 5) {
+            *other &= !3;
+        }
+        if let Some(slice) = d.get_mut(at + 6..at + 24) {
+            slice.fill(0);
+        }
+    }
+    for at in hide_patches {
+        // STB_WEAK so strong definitions in route objects or stubs.o win cleanly,
+        // STV_HIDDEN so --gc-sections discards all unused functions in this CGU.
+        if let Some(info_byte) = d.get_mut(at + 4) {
+            *info_byte = (2 << 4) | (*info_byte & 0xf);
+        }
+        if let Some(other) = d.get_mut(at + 5) {
+            *other = (*other & !3) | 2;
+        }
+    }
+}
+
+/// Undefined dynamic symbols (`SHN_UNDEF` in `.dynsym`) of a linked ELF shared object.
+pub fn elf_dynsym_undef(path: &Path) -> Option<BTreeSet<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 64];
+    f.read_exact(&mut head).ok()?;
+    if &head[..4] != b"\x7fELF" || head[4] != 2 {
+        return None;
+    }
+    let u16_at = |b: &[u8], at: usize| {
+        Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize)
+    };
+    let u32_at = |b: &[u8], at: usize| {
+        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    let u64_at = |b: &[u8], at: usize| {
+        Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?) as usize)
+    };
+    let (shoff, shentsize, shnum) =
+        (u64_at(&head, 0x28)?, u16_at(&head, 0x3a)?, u16_at(&head, 0x3c)?);
+    let mut table = vec![0u8; shentsize * shnum];
+    f.seek(SeekFrom::Start(shoff as u64)).ok()?;
+    f.read_exact(&mut table).ok()?;
+    let section = |i: usize| {
+        let h = i * shentsize;
+        Some((
+            u32_at(&table, h + 4)?,
+            u64_at(&table, h + 0x18)?,
+            u64_at(&table, h + 0x20)?,
+            u32_at(&table, h + 0x28)?,
+        ))
+    };
+    let mut out = BTreeSet::new();
+    for i in 0..shnum {
+        let (kind, offset, size, link) = section(i)?;
+        if kind != 11 {
+            continue;
+        }
+        let (_, str_offset, str_size, _) = section(link)?;
+        let mut symbols = vec![0u8; size];
+        f.seek(SeekFrom::Start(offset as u64)).ok()?;
+        f.read_exact(&mut symbols).ok()?;
+        let mut strings = vec![0u8; str_size];
+        f.seek(SeekFrom::Start(str_offset as u64)).ok()?;
+        f.read_exact(&mut strings).ok()?;
+        for k in 1..size / 24 {
+            let at = k * 24;
+            let (name, shndx) = (u32_at(&symbols, at)?, u16_at(&symbols, at + 6)?);
+            if shndx != 0 || name == 0 || symbols.get(at + 4).is_some_and(|i| i >> 4 == 2) {
+                continue;
+            }
+            let rest = strings.get(name..)?;
+            let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            if let Ok(s) = std::str::from_utf8(&rest[..end])
+                && !s.is_empty()
+            {
+                out.insert(s.to_string());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Returns every defined writable (`.data*`, `.bss*`) and TLS (`.tdata*`, `.tbss*`) symbol in a
+/// 64-bit ELF executable so `--dynamic-list` exports all mutable/TLS variables without bloating
+/// `.dynsym` with functions and `.rodata` constants. Returns `None` on non-ELF binaries (e.g. macOS).
+pub fn elf_writable_vars(path: &Path) -> Option<BTreeSet<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 64];
+    f.read_exact(&mut head).ok()?;
+    if &head[..4] != b"\x7fELF" || head[4] != 2 {
+        return None;
+    }
+    let u16_at = |b: &[u8], at: usize| {
+        Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize)
+    };
+    let u32_at = |b: &[u8], at: usize| {
+        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    let u64_at = |b: &[u8], at: usize| {
+        Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?) as usize)
+    };
+    let (shoff, shentsize, shnum, shstrndx) =
+        (u64_at(&head, 0x28)?, u16_at(&head, 0x3a)?, u16_at(&head, 0x3c)?, u16_at(&head, 0x3e)?);
+    let mut table = vec![0u8; shentsize * shnum];
+    f.seek(SeekFrom::Start(shoff as u64)).ok()?;
+    f.read_exact(&mut table).ok()?;
+    let sec = |i: usize| {
+        let h = i * shentsize;
+        Some((
+            u32_at(&table, h)?,
+            u32_at(&table, h + 4)?,
+            u64_at(&table, h + 0x18)?,
+            u64_at(&table, h + 0x20)?,
+            u32_at(&table, h + 0x28)?,
+        ))
+    };
+    let (_, _, shstr_off, shstr_size, _) = sec(shstrndx)?;
+    let mut shstr = vec![0u8; shstr_size];
+    f.seek(SeekFrom::Start(shstr_off as u64)).ok()?;
+    f.read_exact(&mut shstr).ok()?;
+    fn cstr(buf: &[u8], at: usize) -> &str {
+        let rest = buf.get(at..).unwrap_or_default();
+        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        std::str::from_utf8(&rest[..end]).unwrap_or_default()
+    }
+    let mut writable = vec![false; shnum];
+    for (i, w) in writable.iter_mut().enumerate() {
+        let (name_off, ..) = sec(i)?;
+        let n = cstr(&shstr, name_off);
+        *w = n.starts_with(".bss")
+            || n.starts_with(".tbss")
+            || n.starts_with(".tdata")
+            || n.starts_with(".data");
+    }
+    let mut out = BTreeSet::new();
+    for i in 0..shnum {
+        let (_, kind, offset, size, link) = sec(i)?;
+        if kind != 2 {
+            continue;
+        }
+        let (_, _, str_off, str_size, _) = sec(link)?;
+        let mut syms = vec![0u8; size];
+        f.seek(SeekFrom::Start(offset as u64)).ok()?;
+        f.read_exact(&mut syms).ok()?;
+        let mut strs = vec![0u8; str_size];
+        f.seek(SeekFrom::Start(str_off as u64)).ok()?;
+        f.read_exact(&mut strs).ok()?;
+        for k in 1..size / 24 {
+            let at = k * 24;
+            let name_off = u32_at(&syms, at)?;
+            let info = *syms.get(at + 4)?;
+            let vis = *syms.get(at + 5)? & 3;
+            let shndx = u16_at(&syms, at + 6)?;
+            let sym_type = info & 0xf;
+            if name_off == 0
+                || vis == 2
+                || shndx == 0
+                || shndx >= shnum
+                || !writable[shndx]
+                || !matches!(sym_type, 1 | 6)
+            {
+                continue;
+            }
+            let n = cstr(&strs, name_off);
+            if !n.is_empty() && !n.starts_with('.') {
+                out.insert(n.to_string());
+            }
+        }
+    }
+    Some(out)
 }
 
 /// The defined symbols of an ELF file that start with `prefix`, read from its symbol table alone
@@ -260,6 +572,8 @@ pub struct HostSymbol {
     pub func: bool,
     /// Lives in a writable or thread local section: a copy of it would be another variable
     pub variable: bool,
+    /// Thread-local symbol (`STT_TLS`), which cannot be resolved via an IFUNC address stub
+    pub tls: bool,
     /// The bytes of a constant
     pub bytes: Vec<u8>,
 }
@@ -485,13 +799,14 @@ impl SymIndex {
             let (kind, flags, addr, offset, _, _) = self.sections.section(shndx)?;
             let sym_kind = info & 0xf;
             let func = sym_kind == 2 || (sym_kind == 0 && flags & 4 != 0);
-            let variable = sym_kind == 6 || flags & 1 != 0 || kind == 8;
+            let tls = sym_kind == 6;
+            let variable = tls || flags & 1 != 0 || kind == 8;
             let bytes = if func || variable || size == 0 || size > 1 << 20 {
                 Vec::new()
             } else {
                 self.sections.read(offset + value.saturating_sub(addr), size).unwrap_or_default()
             };
-            out.insert(name, HostSymbol { value, size, func, variable, bytes });
+            out.insert(name, HostSymbol { value, size, func, variable, tls, bytes });
         }
         Some(out)
     }
@@ -512,15 +827,28 @@ pub fn elf_lookup(
         let (kind, flags, addr, offset, _, _) = sections.section(shndx)?;
         let sym_kind = info & 0xf;
         let func = sym_kind == 2 || (sym_kind == 0 && flags & 4 != 0);
-        let variable = sym_kind == 6 || flags & 1 != 0 || kind == 8;
+        let tls = sym_kind == 6;
+        let variable = tls || flags & 1 != 0 || kind == 8;
         let bytes = if func || variable || size == 0 || size > 1 << 20 {
             Vec::new()
         } else {
             sections.read(offset + value.saturating_sub(addr), size).unwrap_or_default()
         };
-        out.insert(name, HostSymbol { value, size, func, variable, bytes });
+        out.insert(name, HostSymbol { value, size, func, variable, tls, bytes });
     }
     Some(out)
+}
+
+/// Like [`elf_unshare`], but allows objects that contain unshareable local/TLS statics as long as
+/// the caller verifies after `--gc-sections` that none of `scan.unshareable_names` survived into
+/// the linked `.so` (e.g. `mio`'s `NEXT_ID` sitting in an unrelated section of the same CGU).
+pub fn elf_unshare_for_gc(
+    d: &[u8],
+    known: Option<&BTreeSet<String>>,
+) -> Result<(Vec<u8>, Scan), String> {
+    let mut copy = d.to_vec();
+    let scan = elf_symbols_inner(&mut copy, true, known, true).ok_or("unreadable object")?;
+    Ok((copy, scan))
 }
 
 pub fn elf_scan(d: &[u8]) -> Option<Scan> {
