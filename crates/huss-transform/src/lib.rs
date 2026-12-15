@@ -633,6 +633,7 @@ struct LocalDecl {
     name: syn::Ident,
     ty: syn::Type,
     init: proc_macro2::TokenStream,
+    is_const: bool,
 }
 
 struct LocalDecls(Vec<LocalDecl>);
@@ -648,18 +649,18 @@ impl syn::parse::Parse for LocalDecls {
             input.parse::<syn::Token![:]>()?;
             let ty: syn::Type = input.parse()?;
             input.parse::<syn::Token![=]>()?;
-            let init = if input.peek(syn::Token![const]) && input.peek2(syn::token::Brace) {
+            let (is_const, init) = if input.peek(syn::Token![const]) && input.peek2(syn::token::Brace) {
                 input.parse::<syn::Token![const]>()?;
                 let content;
                 syn::braced!(content in input);
-                content.parse::<proc_macro2::TokenStream>()?
+                (true, content.parse::<proc_macro2::TokenStream>()?)
             } else {
-                input.parse::<syn::Expr>()?.to_token_stream()
+                (false, input.parse::<syn::Expr>()?.to_token_stream())
             };
             if input.peek(syn::Token![;]) {
                 input.parse::<syn::Token![;]>()?;
             }
-            out.push(LocalDecl { attrs, vis, name, ty, init });
+            out.push(LocalDecl { attrs, vis, name, ty, init, is_const });
         }
         Ok(LocalDecls(out))
     }
@@ -681,7 +682,7 @@ impl syn::parse::Parse for LazyDecls {
             input.parse::<syn::Token![=]>()?;
             let init = input.parse::<syn::Expr>()?.to_token_stream();
             input.parse::<syn::Token![;]>()?;
-            out.push(LocalDecl { attrs, vis, name, ty, init });
+            out.push(LocalDecl { attrs, vis, name, ty, init, is_const: false });
         }
         Ok(LazyDecls(out))
     }
@@ -716,13 +717,16 @@ impl Statics<'_> {
             let symbol = self.symbol(&d.name.to_string());
             let attrs: String =
                 d.attrs.iter().map(|a| format!("{} ", a.to_token_stream())).collect();
+            let ty = d.ty.to_token_stream();
+            let init = if d.is_const {
+                format!("const {{ {} }}", d.init)
+            } else {
+                format!("{{ {} }}", d.init)
+            };
             out.push_str(&format!(
-                "#[cfg(not(target_arch = \"wasm32\"))] {attrs}#[unsafe(export_name = {symbol:?})] {}static {}: {rt}::DevLocal<{}> = {rt}::DevLocal::new(|| {{ {} }}); ",
+                "#[cfg(not(target_arch = \"wasm32\"))] {attrs}#[unsafe(export_name = {symbol:?})] {}static {}: ::std::thread::LocalKey<{ty}> = {{ ::std::thread_local! {{ static __HUSS_TL_INNER: {ty} = {init}; }} __HUSS_TL_INNER }}; ",
                 vis_text(&d.vis),
                 d.name,
-                d.ty.to_token_stream(),
-                d.init,
-                rt = runtime()
             ));
         }
         self.edits.push(Edit { at, end, text: out });
@@ -1977,13 +1981,19 @@ fn patch_items(
     for item in items {
         let keep = match item {
             syn::Item::Use(_) => true,
+            syn::Item::Const(c) => !c.attrs.iter().any(|a| a.path().is_ident("cfg") && a.to_token_stream().to_string().contains("test")),
             syn::Item::Fn(f) => {
                 let name = f.sig.ident.to_string();
+                let is_test = f.attrs.iter().any(|a| {
+                    a.path().is_ident("test")
+                        || (a.path().is_ident("cfg") && a.to_token_stream().to_string().contains("test"))
+                });
+                let is_reg = name.starts_with("__yawn_register_fns_");
                 let hot = targets.contains(&name)
                     || name.starts_with("__yawn_body_")
                     || name.starts_with("__yawn_boxed_");
                 any |= hot;
-                hot
+                hot || (!is_test && !is_reg)
             }
             syn::Item::Static(s) => {
                 let name = s.ident.to_string();
@@ -2001,7 +2011,8 @@ fn patch_items(
                     out.push_str(&format!("{attrs}{rest}\n"));
                     any = true;
                 }
-                name.starts_with("__YAWN_FNS")
+                let is_yawn_static = s.attrs.iter().any(|a| a.to_token_stream().to_string().contains("__yawn_s_"));
+                name.starts_with("__YAWN_FNS") || is_yawn_static
             }
             syn::Item::Impl(i) if i.trait_.is_none() && path.is_empty() => {
                 for member in &i.items {
@@ -2257,7 +2268,7 @@ pub fn statics_only(text: &str, unit: &str) -> Option<String> {
         at = e.end;
     }
     out.push_str(text.get(at..)?);
-    Some(out)
+    Some(lift_unsafe_ban(out))
 }
 
 /// `text` without what the generated code of a component keeps between its body markers: those
@@ -2531,6 +2542,36 @@ fn cold_line(text: &str, starts: &[usize], swapped: &[(usize, usize)]) -> String
     format!("{COLD}{}\n{COLD_NAMES}{}\n", v.out.join(" "), names.join(" "))
 }
 
+pub fn lift_unsafe_ban(text: String) -> String {
+    if !text.contains("unsafe_code") {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_start();
+        let inner = t.starts_with("#![forbid(") || t.starts_with("#![deny(");
+        if inner && t.contains("unsafe_code") && t.trim_end().ends_with(")]") {
+            let args = t.trim_end().trim_end_matches(")]");
+            let args = args.split_once('(').map(|x| x.1).unwrap_or("");
+            let kept: Vec<&str> = args.split(',').map(str::trim).filter(|a| !a.is_empty() && *a != "unsafe_code").collect();
+            let lead = &line[..line.len() - t.len()];
+            let verb = if t.starts_with("#![forbid(") { "forbid" } else { "deny" };
+            if kept.is_empty() {
+                out.push_str(lead);
+                out.push_str("#![allow(unsafe_code)]");
+            } else {
+                out.push_str(&format!("{lead}#![{verb}({})] #![allow(unsafe_code)]", kept.join(", ")));
+            }
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 fn finish(work: Work<'_>, unit: &str) -> Option<String> {
     let text = work.text;
     let mut cuts = work.skeleton.clone();
@@ -2555,6 +2596,8 @@ fn finish(work: Work<'_>, unit: &str) -> Option<String> {
         at = e.end;
     }
     out.push_str(text.get(at..)?);
+    let out = lift_unsafe_ban(out);
+    let mut out = out;
     let ident: String =
         symbol_unit(unit);
     let registrar = format!("__yawn_register_fns_{ident}");

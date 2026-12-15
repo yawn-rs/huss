@@ -143,7 +143,7 @@ fn elf_symbols_inner(
             }
             let n = e.cstr(strtab + name);
             if bind == 0 {
-                if kind == 6 && shndx != 0 {
+                if kind == 6 && shndx != 0 && !n.contains("__HUSS_TL_INNER") {
                     scan.unshareable = true;
                     scan.reasons.push(format!("tls {n}"));
                     scan.unshareable_names.insert(n.clone());
@@ -161,9 +161,13 @@ fn elf_symbols_inner(
                 continue;
             }
             if shndx == 0 {
-                scan.undefined.insert(n);
+                if !n.contains("__HUSS_TL_INNER") {
+                    scan.undefined.insert(n);
+                }
             } else {
-                if n.contains("__yawn_b") && kind == 2 {
+                if n.contains("__HUSS_TL_INNER") && kind == 2 {
+                    hides.push(at);
+                } else if n.contains("__yawn_b") && kind == 2 {
                     exports.push(at);
                 }
                 if shndx < 0xff00 && sections.get(shndx).is_some_and(|s| writable_segment(&s.0)) {
@@ -181,6 +185,9 @@ fn elf_symbols_inner(
                             if !keep_global_tls {
                                 scan.undefined.insert(n);
                                 patches.push(at);
+    let mut hides = Vec::new();
+    let mut has_new_tl = false;
+    let mut huss_tl_globals: Vec<(usize, String)> = Vec::new();
                                 continue;
                             }
                             scan.defined.insert(n);
@@ -232,6 +239,10 @@ fn elf_symbols_inner(
             let Some(&(_, _, strtab, _, _)) = sections.get(sym_link) else { continue };
             let sym_count = sym_sz / 24;
             let entsize = if *kind == 4 { 24 } else { 16 };
+                                if n.contains("__HUSS_TL_INNER") {
+                                    huss_tl_globals.push((at, n));
+                                    continue;
+                                }
             for i in 0..size / entsize {
                 let at = offset + i * entsize;
                 let Some(r_info) = e.u64(at + 8) else { continue };
@@ -255,17 +266,39 @@ fn elf_symbols_inner(
                 }
                 let sat = sym_off + sym_idx * 24;
                 if e.u16(sat + 6) == Some(0)
+                } else if kind == 1
+                    && n.starts_with("__yawn_s_")
+                    && shndx < 0xff00
+                    && sections.get(shndx).is_some_and(|s| s.0.starts_with(".data.rel.ro"))
+                {
+                    let new_here = known.is_some_and(|k| !k.contains(&n));
+                    scan.writable.insert(n.clone());
+                    if new_here {
+                        has_new_tl = true;
+                    } else if !keep_global_tls {
+                        patches.push(at);
+                    }
                     && let Some(name) = e.u32(sat)
                     && name != 0
                 {
                     scan.unsafe_ifunc_refs.insert(e.cstr(strtab + name));
                 }
+    for (at, n) in huss_tl_globals {
+        if has_new_tl {
+            scan.defined.insert(n);
+        } else {
+            patches.push(at);
+        }
+    }
             }
         }
     }
     Some(scan)
 }
 
+        for at in hides {
+            d[at + 5] = (d[at + 5] & !3) | 2;
+        }
 /// Prepares a pulled dependency object for `--gc-sections` in a shared link:
 /// - Any defined non-local function that already exists in `host_funcs` is rewritten to
 ///   `SHN_UNDEF` (`STB_GLOBAL` + `STV_DEFAULT`), so the library calls the host's copy (directly
@@ -877,4 +910,100 @@ pub fn fast_linker() -> Option<&'static str> {
             Command::new(bin).arg("--version").output().is_ok_and(|o| o.status.success())
         })
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unshared_thread_local_helpers_are_gc_d_in_shared_link() {
+        let dir = std::env::temp_dir().join(format!("huss_elf_tl_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("lib.rs");
+        std::fs::write(
+            &src,
+            r#"
+#[unsafe(export_name = "__yawn_s_test_EXISTING_0")]
+pub static EXISTING: ::std::thread::LocalKey<::std::cell::Cell<bool>> = {
+    ::std::thread_local! {
+        static __HUSS_TL_INNER: ::std::cell::Cell<bool> = const { ::std::cell::Cell::new(false) };
+    }
+    __HUSS_TL_INNER
+};
+
+#[unsafe(export_name = "__yawn_s_test_ADDED_0")]
+pub static ADDED: ::std::thread::LocalKey<::std::cell::Cell<bool>> = {
+    ::std::thread_local! {
+        static __HUSS_TL_INNER: ::std::cell::Cell<bool> = const { ::std::cell::Cell::new(false) };
+    }
+    __HUSS_TL_INNER
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn use_both() -> bool {
+    EXISTING.with(|c| c.get()) || ADDED.with(|c| c.get())
+}
+"#,
+        )
+        .unwrap();
+
+        let rlib = dir.join("libtl_ov.rlib");
+        let status = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--crate-name=tl_ov",
+                "-C",
+                "metadata=ov",
+                "-C",
+                "relocation-model=pic",
+                "-C",
+                "opt-level=0",
+                "-o",
+            ])
+            .arg(&rlib)
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success(), "rustc failed");
+
+        let data = std::fs::read(&rlib).unwrap();
+        let known: BTreeSet<String> = ["__yawn_s_test_EXISTING_0".to_string()].into_iter().collect();
+        let mut objs = Vec::new();
+        for (i, (_, body)) in ar_objects(&data).into_iter().enumerate() {
+            let (unshared, _scan) = elf_unshare(body, Some(&known)).unwrap();
+            let obj_path = dir.join(format!("{i}.o"));
+            std::fs::write(&obj_path, unshared).unwrap();
+            objs.push(obj_path);
+        }
+
+        let so = dir.join("out.so");
+        let link = Command::new("cc")
+            .args(["-shared", "-Wl,-Bsymbolic", "-Wl,--gc-sections", "-o"])
+            .arg(&so)
+            .args(&objs)
+            .output()
+            .unwrap();
+        assert!(link.status.success(), "link failed: {}", String::from_utf8_lossy(&link.stderr));
+
+        let undef = elf_dynsym_undef(&so).unwrap();
+        assert!(
+            undef.contains("__yawn_s_test_EXISTING_0"),
+            "existing LocalKey should remain undefined to bind to host: {undef:?}"
+        );
+        assert!(
+            !undef.iter().any(|s| s.contains("__HUSS_TL_INNER")),
+            "unshared thread_local! helper should be GC'd so no __HUSS_TL_INNER TLS symbol leaks: {undef:?}"
+        );
+        let defined = elf_names(&so, "__yawn_s_").unwrap();
+        assert!(
+            defined.contains("__yawn_s_test_ADDED_0"),
+            "new LocalKey should stay defined in the shared library: {defined:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

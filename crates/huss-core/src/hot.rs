@@ -323,6 +323,7 @@ pub fn rewrite(argv: &mut Vec<String>) -> Option<Rewritten> {
         argv.push("-L".into());
         argv.push(format!("dependency={}", dir.display()));
     }
+                    text = huss_transform::lift_unsafe_ban(text);
     if argv.windows(2).any(|w| w[0] == "--crate-type" && w[1] == "bin") && cfg!(target_os = "linux")
     {
         // the libraries of a swap resolve the program's own functions and statics by name
