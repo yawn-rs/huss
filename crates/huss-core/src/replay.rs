@@ -95,10 +95,10 @@ pub fn shim() -> Option<ExitCode> {
                 run_argv = a;
                 group_logs = groups;
             }
-            crate::split::Outcome::Invalid(errors) => {
             crate::split::Outcome::Killed(sig) => {
                 return Some(ExitCode::from((128 + sig) as u8));
             }
+            crate::split::Outcome::Invalid(errors) => {
                 for e in &errors {
                     eprintln!("huss: syntax error in {e}");
                 }
@@ -150,8 +150,6 @@ pub fn shim() -> Option<ExitCode> {
             }
         }
         let status = child.wait();
-        if let Some(file) = std::env::var_os("HUSS_TIMES") {
-            use std::io::Write;
         #[cfg(unix)]
         if let Ok(s) = &status {
             use std::os::unix::process::ExitStatusExt;
@@ -159,6 +157,8 @@ pub fn shim() -> Option<ExitCode> {
                 return Some(ExitCode::from((128 + sig) as u8));
             }
         }
+        if let Some(file) = std::env::var_os("HUSS_TIMES") {
+            use std::io::Write;
             let name = run_argv.iter().position(|a| a == "--crate-name").and_then(|i| run_argv.get(i + 1)).cloned().unwrap_or_default();
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
                 let _ = writeln!(f, "{name} {:.2}", started.elapsed().as_secs_f32());
@@ -655,6 +655,7 @@ impl Lane {
 
     pub fn complete(&mut self) {
         self.complete = true;
+        self.compact();
         // cargo may have written the lockfile while it ran: the commands are those of the manifests as they are now
         self.stamp = manifest_stamp(&self.root);
         if self.stamp != 0 {
@@ -665,8 +666,35 @@ impl Lane {
     /// The commands in the log are those of the manifests as they are now: the next start may use
     /// them, and the crates cargo finds fresh are left as they are
     pub fn keep(&mut self) {
+        self.compact();
         self.stamp = manifest_stamp(&self.root);
         let _ = std::fs::write(self.log.with_extension("stamp"), self.stamp.to_string());
+    }
+
+    fn compact(&mut self) {
+        self.learn();
+        if self.cmds.is_empty() {
+            return;
+        }
+        let mut entries: Vec<&Cmd> = self.cmds.values().collect();
+        entries.sort_by_key(|c| c.seq);
+        let tmp = self.log.with_extension("log.tmp");
+        let Ok(mut f) = std::fs::File::create(&tmp) else { return };
+        let mut written = 0u64;
+        for c in entries {
+            let line = serde_json::json!({ "cwd": c.cwd, "argv": c.argv, "env": c.env }).to_string();
+            if writeln!(f, "{line}").is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+            written += line.len() as u64 + 1;
+        }
+        drop(f);
+        if std::fs::rename(&tmp, &self.log).is_ok() {
+            self.pos = written;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     pub fn kept(&self) -> bool {
