@@ -61,6 +61,49 @@ fn terminal_width() -> usize {
     80
 }
 
+fn terminal_rows() -> usize {
+    #[cfg(unix)]
+    {
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(2, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_row > 0 {
+            return size.ws_row as usize;
+        }
+    }
+    0
+}
+
+#[cfg(unix)]
+static PINNED_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Pinned {
+    rows: usize,
+}
+
+impl Pinned {
+    fn new() -> Option<Pinned> {
+        let rows = terminal_rows();
+        if rows < 6 {
+            return None;
+        }
+        eprint!("\n\x1b[1;{}r\x1b[{};1H", rows - 1, rows - 1);
+        #[cfg(unix)]
+        PINNED_ROWS.store(rows, std::sync::atomic::Ordering::Relaxed);
+        Some(Pinned { rows })
+    }
+
+    fn draw(&self, line: &str) {
+        eprint!("\x1b7\x1b[{};1H{line}\x1b[K\x1b8", self.rows);
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        eprint!("\x1b7\x1b[{};1H\x1b[K\x1b[r\x1b8", self.rows);
+        #[cfg(unix)]
+        PINNED_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn progress_line(done: u32, total: u32, running: &[String], width: usize) -> String {
     let bar = (width / 4).clamp(10, 60) - 2;
     let filled = if total == 0 { 0 } else { (done as usize * bar / total as usize).min(bar) };
@@ -539,7 +582,14 @@ impl Hot {
                 if tty {
                     if last.elapsed() >= Duration::from_millis(80) {
                         last = Instant::now();
-                        eprint!("\r{}\x1b[K", progress_line(*done, *total, running, terminal_width()));
+                        let line = progress_line(*done, *total, running, terminal_width());
+                        if pinned.is_none() {
+                            pinned = Pinned::new();
+                        }
+                        match &pinned {
+                            Some(p) => p.draw(&line),
+                            None => eprint!("\r{line}\x1b[K"),
+                        }
                     }
                 } else if last.elapsed() >= Duration::from_secs(4) {
                     last = Instant::now();
@@ -561,7 +611,7 @@ impl Hot {
             _ => {}
         })
         .map_err(|e| HotError::new(e.to_string()))?;
-        if tty {
+        if pinned.take().is_none() && tty {
             eprint!("\r\x1b[K");
         }
         for e in &errors {
@@ -577,6 +627,7 @@ impl Hot {
         self.native.set_app_exe(&exe);
         self.native.reset(&self.run_dir);
         self.exe = exe;
+        let mut pinned: Option<Pinned> = None;
         self.splits = crate::split::load_plans(&self.hot);
         self.snapshot();
         say(format!("built in {:.1}s", t.elapsed().as_secs_f32()));
