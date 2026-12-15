@@ -45,13 +45,23 @@ fn argv_for(base: &[String], root: &Path, name: &str, file: &Path, deps: &[(Stri
                 i += 2;
                 continue;
             }
-            "-C" if next.starts_with("metadata=") || next.starts_with("extra-filename=") || next.starts_with("incremental=") => {
+            "-C" if next.starts_with("metadata=")
+                || next.starts_with("extra-filename=")
+                || next.starts_with("incremental=")
+                || next.starts_with("codegen-units=") =>
+            {
                 i += 2;
                 continue;
             }
             _ => {}
         }
-        if a.starts_with("--emit=") || a.starts_with("--json=") || a.starts_with("-Cmetadata=") || a.starts_with("-Cextra-filename=") || a.starts_with("-Cincremental=") {
+        if a.starts_with("--emit=")
+            || a.starts_with("--json=")
+            || a.starts_with("-Cmetadata=")
+            || a.starts_with("-Cextra-filename=")
+            || a.starts_with("-Cincremental=")
+            || a.starts_with("-Ccodegen-units=")
+        {
             i += 1;
             continue;
         }
@@ -64,6 +74,7 @@ fn argv_for(base: &[String], root: &Path, name: &str, file: &Path, deps: &[(Stri
     }
     out.extend(["--crate-name".into(), name.into(), "--crate-type".into(), "rlib".into()]);
     out.push("--emit=metadata,link".into());
+    out.extend(["-C".into(), "codegen-units=1".into()]);
     let meta = value(base, "-C")
         .filter(|v| v.starts_with("metadata="))
         .cloned()
@@ -94,6 +105,7 @@ pub enum Outcome {
     Whole,
     Split { argv: Vec<String>, groups: Vec<Vec<String>> },
     Failed(Vec<String>),
+    Killed(i32),
     /// A file of the crate does not parse: nothing is compiled, the error is the answer
     Invalid(Vec<String>),
 }
@@ -105,7 +117,6 @@ pub fn compile(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> Com
             (a.ends_with(".rs") && !a.starts_with('-') && !matches!(argv[i - 1].as_str(), "--extern" | "-L"))
                 .then(|| PathBuf::from(a))
         })
-    Killed(i32),
         && let Ok(mut text) = std::fs::read_to_string(&root)
         && !text.ends_with(START)
     {
@@ -174,6 +185,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     let mut done: BTreeSet<String> = BTreeSet::new();
     let mut started: BTreeSet<String> = BTreeSet::new();
     let mut failed: Option<Vec<String>> = None;
+    let mut killed: Option<i32> = None;
     let mut product: BTreeMap<String, u64> = BTreeMap::new();
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let (tx, rx) = std::sync::mpsc::channel::<(String, bool, Option<i32>, Vec<String>, u64)>();
@@ -185,7 +197,6 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
         extra.hash(&mut h);
         for w in argv.windows(2) {
             if w[0] == "--extern"
-    let mut killed: Option<i32> = None;
                 && let Some((_, path)) = w[1].split_once('=')
                 && let Ok(meta) = std::fs::metadata(path)
             {
@@ -244,6 +255,13 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
                             let _ = tx.send((name, false, None, vec!["huss: cannot run rustc".to_string()], 0));
                             return;
                         };
+                        #[cfg(unix)]
+                        let sig = {
+                            use std::os::unix::process::ExitStatusExt;
+                            output.status.signal()
+                        };
+                        #[cfg(not(unix))]
+                        let sig: Option<i32> = None;
                         let lines: Vec<String> = String::from_utf8_lossy(&output.stderr)
                             .lines()
                             .filter(|l| !l.contains("\"artifact\""))
@@ -255,13 +273,6 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
                             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
                                 let _ = writeln!(f, "{name} {:.2}", began.elapsed().as_secs_f32());
                             }
-                        #[cfg(unix)]
-                        let sig = {
-                            use std::os::unix::process::ExitStatusExt;
-                            output.status.signal()
-                        };
-                        #[cfg(not(unix))]
-                        let sig: Option<i32> = None;
                         }
                         if ok {
                             let _ = std::fs::write(&stamp, key.to_string());
@@ -286,6 +297,9 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
             }
         }
     });
+    if let Some(s) = killed {
+        return Outcome::Killed(s);
+    }
     if failed.is_none() && done.len() < jobs.len() {
         return Outcome::Failed(vec!["huss: the crates of the split depend on each other in a circle".into()]);
     }
@@ -296,9 +310,6 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     named.extend(["-L".into(), format!("dependency={}", out_dir.display())]);
     for c in &groups {
         named.extend(["--extern".into(), format!("{}={}", c.name, rlib(&c.name).display())]);
-    }
-    if let Some(s) = killed {
-        return Outcome::Killed(s);
     }
     if let Ok(mut text) = std::fs::read_to_string(&facade.root_file) {
         text.push_str(START);
@@ -592,9 +603,28 @@ pub fn turn_on(r: &Rewritten) {
 }
 
 /// Marks the package as one that is not cut; `false` when it already was
+fn may_be_split_error(why: &[String]) -> bool {
+    const CODES: &[&str] = &[
+        "E0116", "E0117", "E0364", "E0365", "E0412", "E0425", "E0432", "E0433", "E0446",
+        "E0599", "E0603", "E0616", "E0624",
+    ];
+    why.iter().any(|l| {
+        CODES.iter().any(|c| l.contains(c))
+            || l.contains("is private")
+            || l.contains("depend on each other in a circle")
+    })
+}
+
 pub fn turn_off(r: &Rewritten, why: &[String]) -> bool {
     let off = r.hot.join("split-off").join(&r.pkg);
     if off.exists() {
+        return false;
+    }
+    let had_plan = r.hot.join("split").join(format!("{}.json", r.pkg)).is_file();
+    if had_plan && !may_be_split_error(why) {
+        return false;
+    }
+    if why.iter().any(|l| l.contains("can't find crate") || l.contains("E0463")) {
         return false;
     }
     if let Some(dir) = off.parent() {

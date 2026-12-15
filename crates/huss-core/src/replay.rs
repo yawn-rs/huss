@@ -85,6 +85,7 @@ pub fn shim() -> Option<ExitCode> {
         let mut run_argv: Vec<String>;
         let mut group_logs: Vec<Vec<String>>;
         let mut turned_off = false;
+        let mut split_user_error = false;
         let ok = loop {
         run_argv = argv.clone();
         group_logs = Vec::new();
@@ -122,6 +123,7 @@ pub fn shim() -> Option<ExitCode> {
                     turned_off = true;
                     continue;
                 }
+                split_user_error = true;
                 break false;
             }
         }
@@ -191,6 +193,12 @@ pub fn shim() -> Option<ExitCode> {
             }
             log_it(&run_argv);
             return Some(ExitCode::SUCCESS);
+        }
+        if split_user_error {
+            for line in held {
+                eprintln!("{line}");
+            }
+            return Some(ExitCode::FAILURE);
         }
         crate::hot::not_hot(&held);
         let mut cmd = rustc_command(&original);
