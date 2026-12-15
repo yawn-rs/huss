@@ -29,7 +29,7 @@ pub struct Native {
     host: Option<HostInfo>,
     rlibs: Option<Vec<PathBuf>>,
     host_sys_imports: Option<BTreeSet<String>>,
-    dep_index: Option<std::sync::Arc<std::sync::Mutex<Option<HashMap<String, (PathBuf, usize)>>>>>,
+    dep_index: Option<std::sync::Arc<std::sync::Mutex<Option<DepIndex>>>>,
     dep_cache: HashMap<(PathBuf, usize), CachedDep>,
     key_deps: HashMap<String, Vec<(PathBuf, usize)>>,
     key_extra_undef: HashMap<String, BTreeSet<String>>,
@@ -61,7 +61,12 @@ impl Native {
         self.app_statics();
         let _ = self.stubs(Path::new("."), &none, &none, &none);
         if let Some(host) = &self.host {
-            while host.index.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            while host
+                .index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
@@ -90,7 +95,13 @@ impl Native {
 
     /// The program was rebuilt: the libraries loaded into the old one are gone with it
     pub fn reset(&mut self, dev_dir: &Path) {
-        let _ = std::fs::remove_dir_all(dev_dir.join("native"));
+        if std::env::var_os("HUSS_KEEP_OBJECTS").is_some() {
+            let kept = dev_dir.join("native.kept");
+            let _ = std::fs::remove_dir_all(&kept);
+            let _ = std::fs::rename(dev_dir.join("native"), &kept);
+        } else {
+            let _ = std::fs::remove_dir_all(dev_dir.join("native"));
+        }
         let _ = std::fs::create_dir_all(dev_dir);
         let _ = std::fs::write(dev_dir.join("native.json"), "[]");
         self.list.clear();
@@ -106,11 +117,17 @@ impl Native {
         undefined: &BTreeSet<String>,
         unsafe_ifunc_refs: &BTreeSet<String>,
     ) -> Result<Option<PathBuf>, String> {
-        let Some(exe) = self.app_exe.clone() else { return Ok(None) };
-        let Ok(meta) = std::fs::metadata(&exe) else { return Ok(None) };
+        let Some(exe) = self.app_exe.clone() else {
+            return Ok(None);
+        };
+        let Ok(meta) = std::fs::metadata(&exe) else {
+            return Ok(None);
+        };
         let stamp = (meta.modified().map_err(|e| e.to_string())?, meta.len());
         if self.host.as_ref().is_none_or(|h| h.stamp != stamp) {
-            let Some((exports, anchor)) = elf_exports(&exe) else { return Ok(None) };
+            let Some((exports, anchor)) = elf_exports(&exe) else {
+                return Ok(None);
+            };
             let index = std::sync::Arc::new(std::sync::Mutex::new(None));
             let (slot, path) = (index.clone(), exe.clone());
             std::thread::spawn(move || {
@@ -119,12 +136,20 @@ impl Native {
                     *g = Some(built);
                 }
             });
-            self.host = Some(HostInfo { index, stamp, exports, anchor, looked: Default::default() });
+            self.host = Some(HostInfo {
+                index,
+                stamp,
+                exports,
+                anchor,
+                looked: Default::default(),
+            });
         }
         let host = self.host.as_mut().expect("set above");
         let missing: BTreeSet<String> = undefined
             .iter()
-            .filter(|n| !defined.contains(*n) && !host.exports.contains(*n) && !host.looked.contains_key(*n))
+            .filter(|n| {
+                !defined.contains(*n) && !host.exports.contains(*n) && !host.looked.contains_key(*n)
+            })
             .cloned()
             .collect();
         if !missing.is_empty() {
@@ -155,8 +180,11 @@ impl Native {
         let mut asm = String::new();
         for (name, symbol) in needed {
             if symbol.variable {
-                if cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))
-                    && !symbol.tls
+                if cfg!(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    target_env = "gnu"
+                )) && !symbol.tls
                     && !unsafe_ifunc_refs.contains(name)
                     && let Some((anchor, at)) = &host.anchor
                 {
@@ -166,11 +194,15 @@ impl Native {
                     ));
                     continue;
                 }
-                return Err(format!("the library needs {name}, a variable the program keeps to itself"));
+                return Err(format!(
+                    "the library needs {name}, a variable the program keeps to itself"
+                ));
             }
             if symbol.func {
                 let Some((anchor, at)) = &host.anchor else {
-                    return Err(format!("the library needs {name}, and the program exports nothing to find it by"));
+                    return Err(format!(
+                        "the library needs {name}, and the program exports nothing to find it by"
+                    ));
                 };
                 let delta = symbol.value as i64 - *at as i64;
                 asm.push_str(&format!(
@@ -182,7 +214,9 @@ impl Native {
                 ));
             } else {
                 if symbol.bytes.is_empty() {
-                    return Err(format!("the library needs {name}, whose contents are not known"));
+                    return Err(format!(
+                        "the library needs {name}, whose contents are not known"
+                    ));
                 }
                 let bytes: Vec<String> = symbol.bytes.iter().map(|b| b.to_string()).collect();
                 asm.push_str(&format!(
@@ -197,7 +231,13 @@ impl Native {
         let object = dir.join("stubs.o");
         std::fs::write(&source, asm).map_err(|e| e.to_string())?;
         let assembled = if !cfg!(target_os = "macos") {
-            Command::new("as").arg(&source).arg("-o").arg(&object).output().ok().filter(|o| o.status.success())
+            Command::new("as")
+                .arg(&source)
+                .arg("-o")
+                .arg(&object)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
         } else {
             None
         };
@@ -222,7 +262,9 @@ impl Native {
         undefined: &BTreeSet<String>,
         host_sys_imports: &BTreeSet<String>,
     ) -> BTreeSet<String> {
-        let Some(host) = &self.host else { return BTreeSet::new() };
+        let Some(host) = &self.host else {
+            return BTreeSet::new();
+        };
         undefined
             .iter()
             .filter(|n| {
@@ -274,29 +316,219 @@ impl Native {
         let mut defined: BTreeSet<String> = BTreeSet::new();
         let mut undefined: BTreeSet<String> = BTreeSet::new();
         let mut unsafe_ifunc_refs: BTreeSet<String> = BTreeSet::new();
+        let app_stamp = self
+            .app_exe
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        let unshared_root = dev_dir.join("native-unshared");
         for (n, (rlib, lazily)) in parts.iter().enumerate() {
-            let members: Vec<(String, Vec<u8>)> = if rlib.is_dir() {
-                let mut found = Vec::new();
-                for e in std::fs::read_dir(rlib).map_err(|e| fallback(&e.to_string()))?.flatten() {
+            if rlib.is_dir() {
+                let mut files: Vec<(PathBuf, String, (std::time::SystemTime, u64))> = Vec::new();
+                for e in std::fs::read_dir(rlib)
+                    .map_err(|e| fallback(&e.to_string()))?
+                    .flatten()
+                {
                     let path = e.path();
-                    if path.extension().is_some_and(|x| x == "o") {
-                        let data = std::fs::read(&path).map_err(|e| fallback(&e.to_string()))?;
-                        found.push((e.file_name().to_string_lossy().into_owned(), data));
+                    if path.extension().is_some_and(|x| x == "o")
+                        && let Ok(m) = e.metadata()
+                        && let Ok(mt) = m.modified()
+                    {
+                        files.push((
+                            path,
+                            e.file_name().to_string_lossy().into_owned(),
+                            (mt, m.len()),
+                        ));
                     }
                 }
-                found
-            } else {
-                let data = std::fs::read(rlib).map_err(|e| fallback(&e.to_string()))?;
-                ar_objects(&data).into_iter().map(|(n, b)| (n.to_string(), b.to_vec())).collect()
-            };
-            for (i, (name, body)) in members.iter().enumerate() {
-                let path = tmp.join(format!("{n}-{i}-{}", name.replace('/', "_")));
-                let (body, scan) = elf_unshare(body, known.as_ref()).map_err(|e| fallback(&e))?;
+                let dir_tag = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    rlib.hash(&mut h);
+                    format!("{:016x}", h.finish())
+                };
+                let cache_dir = unshared_root.join(&dir_tag);
+                let mut to_process: Vec<(PathBuf, PathBuf, (std::time::SystemTime, u64))> =
+                    Vec::new();
+                {
+                    let guard = unshared_obj_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (src, name, stamp) in files {
+                        let dst = cache_dir.join(name.replace('/', "_"));
+                        if let Some((st, app_st, scan)) = guard.get(&src)
+                            && *st == stamp
+                            && *app_st == app_stamp
+                            && dst.is_file()
+                        {
+                            defined.extend(scan.defined.iter().cloned());
+                            undefined.extend(scan.undefined.iter().cloned());
+                            unsafe_ifunc_refs.extend(scan.unsafe_ifunc_refs.iter().cloned());
+                            if *lazily {
+                                lazy.push(dst)
+                            } else {
+                                objects.push(dst)
+                            }
+                        } else {
+                            to_process.push((src, dst, stamp));
+                        }
+                    }
+                }
+                if !to_process.is_empty() {
+                    std::fs::create_dir_all(&cache_dir).map_err(|e| fallback(&e.to_string()))?;
+                    let workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        .min(to_process.len());
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let results: std::sync::Mutex<
+                        Vec<(
+                            PathBuf,
+                            PathBuf,
+                            (std::time::SystemTime, u64),
+                            crate::elf::Scan,
+                        )>,
+                    > = std::sync::Mutex::new(Vec::with_capacity(to_process.len()));
+                    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+                    let known_ref = known.as_ref();
+                    std::thread::scope(|scope| {
+                        for _ in 0..workers {
+                            scope.spawn(|| {
+                                let mut local = Vec::new();
+                                loop {
+                                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some((src, dst, stamp)) = to_process.get(i) else {
+                                        break;
+                                    };
+                                    let data = match std::fs::read(src) {
+                                        Ok(d) => d,
+                                        Err(e) => {
+                                            let mut g =
+                                                first_err.lock().unwrap_or_else(|x| x.into_inner());
+                                            if g.is_none() {
+                                                *g = Some(e.to_string());
+                                            }
+                                            return;
+                                        }
+                                    };
+                                    let (body, scan) = match elf_unshare(&data, known_ref) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            let mut g =
+                                                first_err.lock().unwrap_or_else(|x| x.into_inner());
+                                            if g.is_none() {
+                                                *g = Some(e);
+                                            }
+                                            return;
+                                        }
+                                    };
+                                    if let Err(e) = std::fs::write(dst, body) {
+                                        let mut g =
+                                            first_err.lock().unwrap_or_else(|x| x.into_inner());
+                                        if g.is_none() {
+                                            *g = Some(e.to_string());
+                                        }
+                                        return;
+                                    }
+                                    local.push((src.clone(), dst.clone(), *stamp, scan));
+                                }
+                                results
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .extend(local);
+                            });
+                        }
+                    });
+                    if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                        return Err(fallback(&e));
+                    }
+                    let mut guard = unshared_obj_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (src, dst, stamp, scan) in
+                        results.into_inner().unwrap_or_else(|e| e.into_inner())
+                    {
+                        defined.extend(scan.defined.iter().cloned());
+                        undefined.extend(scan.undefined.iter().cloned());
+                        unsafe_ifunc_refs.extend(scan.unsafe_ifunc_refs.iter().cloned());
+                        if *lazily {
+                            lazy.push(dst.clone())
+                        } else {
+                            objects.push(dst.clone())
+                        }
+                        guard.insert(src, (stamp, app_stamp, scan));
+                    }
+                }
+                continue;
+            }
+            let data = std::fs::read(rlib).map_err(|e| fallback(&e.to_string()))?;
+            let members: Vec<(String, &[u8])> = ar_objects(&data)
+                .into_iter()
+                .map(|(name, b)| (name.to_string(), b))
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let workers = std::thread::available_parallelism()
+                .map(|w| w.get())
+                .unwrap_or(1)
+                .min(members.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results: std::sync::Mutex<Vec<(usize, PathBuf, crate::elf::Scan)>> =
+                std::sync::Mutex::new(Vec::with_capacity(members.len()));
+            let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            let known_ref = known.as_ref();
+            let tmp_ref = &tmp;
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((name, body)) = members.get(i) else {
+                                break;
+                            };
+                            let path = tmp_ref.join(format!("{n}-{i}-{}", name.replace('/', "_")));
+                            let (unshared, scan) = match elf_unshare(body, known_ref) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    let mut g = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                                    if g.is_none() {
+                                        *g = Some(e);
+                                    }
+                                    return;
+                                }
+                            };
+                            if let Err(e) = std::fs::write(&path, unshared) {
+                                let mut g = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                                if g.is_none() {
+                                    *g = Some(e.to_string());
+                                }
+                                return;
+                            }
+                            local.push((i, path, scan));
+                        }
+                        results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(local);
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(fallback(&e));
+            }
+            let mut done = results.into_inner().unwrap_or_else(|e| e.into_inner());
+            done.sort_by_key(|(i, _, _)| *i);
+            for (_, path, scan) in done {
                 defined.extend(scan.defined);
                 undefined.extend(scan.undefined);
                 unsafe_ifunc_refs.extend(scan.unsafe_ifunc_refs);
-                std::fs::write(&path, body).map_err(|e| fallback(&e.to_string()))?;
-                if *lazily { lazy.push(path) } else { objects.push(path) }
+                if *lazily {
+                    lazy.push(path)
+                } else {
+                    objects.push(path)
+                }
             }
         }
         if objects.is_empty() {
@@ -328,12 +560,20 @@ impl Native {
             .stubs(&tmp, &defined, &undefined, &unsafe_ifunc_refs)
             .map_err(|e| fallback(&e))?;
         if std::env::var_os("YAWN_PROFILE").is_some() {
-            huss_split::profile::push(format!("SIDE-PROF {key} before-link {:?} (stubs {:?})", t_all.elapsed(), t_stubs.elapsed()));
+            huss_split::profile::push(format!(
+                "SIDE-PROF {key} before-link {:?} (stubs {:?})",
+                t_all.elapsed(),
+                t_stubs.elapsed()
+            ));
         }
         self.version += 1;
         let out = work.join(format!("{}.{}.so", key, self.version));
         let t = std::time::Instant::now();
-        let fast = if cfg!(target_os = "macos") { None } else { fast_linker() };
+        let fast = if cfg!(target_os = "macos") {
+            None
+        } else {
+            fast_linker()
+        };
         let run_link = |objs: &[PathBuf], laz: &[PathBuf], stubs: Option<&PathBuf>| {
             let link = |ld: Option<&str>| {
                 if ld == Some("mold") && !cfg!(target_os = "macos") {
@@ -435,7 +675,9 @@ impl Native {
         // keeps ONLY the actually referenced function(s) and discards the rest of the CGU.
         if let Some((exe, rlibs, host_sys_imports)) = rlibs_and_sys {
             loop {
-                let Some(so_undef) = elf_dynsym_undef(&out) else { break };
+                let Some(so_undef) = elf_dynsym_undef(&out) else {
+                    break;
+                };
                 let need_host_check: BTreeSet<String> = so_undef
                     .iter()
                     .filter(|n| {
@@ -453,7 +695,9 @@ impl Native {
                         .stubs(&tmp, &defined, &undefined, &unsafe_ifunc_refs)
                         .map_err(|e| fallback(&e))?;
                     let resolved_any = check_copy.iter().any(|n| {
-                        self.host.as_ref().is_some_and(|h| matches!(h.looked.get(n), Some(Some(_))))
+                        self.host
+                            .as_ref()
+                            .is_some_and(|h| matches!(h.looked.get(n), Some(Some(_))))
                     });
                     if resolved_any {
                         let entry = self.key_extra_undef.entry(key.to_string()).or_default();
@@ -476,10 +720,7 @@ impl Native {
                     .filter(|n| !unresolvable.contains(n))
                     .collect();
                 if !missing_from_host.is_empty() {
-                    let dep_idx_guard = self
-                        .dep_index
-                        .as_ref()
-                        .and_then(|s| s.lock().ok());
+                    let dep_idx_guard = self.dep_index.as_ref().and_then(|s| s.lock().ok());
                     let dep_idx_ref = dep_idx_guard.as_ref().and_then(|g| g.as_ref());
                     let extra = pull_native_dep_objects(
                         &missing_from_host,
@@ -522,7 +763,10 @@ impl Native {
                         .iter()
                         .find(|n| defined_in_so.contains(*n))
                         .map(|n| format!("pulled dependency object kept unshareable static `{n}`")),
-                    None => Some("the library has no symbol table to check pulled statics against".to_string()),
+                    None => Some(
+                        "the library has no symbol table to check pulled statics against"
+                            .to_string(),
+                    ),
                 };
                 if let Some(why) = leaked {
                     let _ = std::fs::remove_file(&out);
@@ -546,7 +790,12 @@ impl Native {
             }
         }
         if std::env::var_os("YAWN_PROFILE").is_some() {
-            huss_split::profile::push(format!("SIDE-PROF {} so-link {:?} ({})", key, t.elapsed(), fast.unwrap_or("cc")));
+            huss_split::profile::push(format!(
+                "SIDE-PROF {} so-link {:?} ({})",
+                key,
+                t.elapsed(),
+                fast.unwrap_or("cc")
+            ));
         }
         if std::env::var_os("HUSS_KEEP_OBJECTS").is_none() {
             let _ = std::fs::remove_dir_all(&tmp);
@@ -558,8 +807,11 @@ impl Native {
             d != key
         });
         self.list.push((key.to_string(), out));
-        let list: Vec<String> =
-            self.list.iter().map(|(_, p)| p.to_string_lossy().into_owned()).collect();
+        let list: Vec<String> = self
+            .list
+            .iter()
+            .map(|(_, p)| p.to_string_lossy().into_owned())
+            .collect();
         std::fs::write(
             dev_dir.join("native.json"),
             serde_json::to_string(&list).unwrap_or_default(),
@@ -602,11 +854,31 @@ pub fn rustc_emit(
     }
     let has = |ext: &str| {
         std::fs::read_dir(&work).ok().and_then(|rd| {
-            rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == ext))
+            rd.flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|x| x == ext))
         })
     };
     // a program was asked for its objects only: the directory holds them
-    has("rlib").or_else(|| has("o").map(|_| work.clone())).ok_or_else(|| fallback("rustc produced no library"))
+    has("rlib")
+        .or_else(|| has("o").map(|_| work.clone()))
+        .ok_or_else(|| fallback("rustc produced no library"))
+}
+
+type UnsharedObjCache = std::sync::Mutex<
+    std::collections::HashMap<
+        PathBuf,
+        (
+            (std::time::SystemTime, u64),
+            Option<(std::time::SystemTime, u64)>,
+            crate::elf::Scan,
+        ),
+    >,
+>;
+
+fn unshared_obj_cache() -> &'static UnsharedObjCache {
+    static CACHE: std::sync::OnceLock<UnsharedObjCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
 pub fn native_argv(rec: &Recorded, out: &Path, incr: &Path, emit: &str) -> Vec<String> {
@@ -631,7 +903,11 @@ pub fn native_argv(rec: &Recorded, out: &Path, incr: &Path, emit: &str) -> Vec<S
         argv.push(rec.argv[i].clone());
         i += 1;
     }
-    argv.extend([emit.into(), "--out-dir".into(), out.to_string_lossy().into_owned()]);
+    argv.extend([
+        emit.into(),
+        "--out-dir".into(),
+        out.to_string_lossy().into_owned(),
+    ]);
     argv.extend(["-C".into(), format!("incremental={}", incr.display())]);
     if emit == "--emit=metadata" {
         argv.extend(["-Z".into(), "always-encode-mir=yes".into()]);
@@ -661,10 +937,7 @@ pub fn nightly() -> bool {
 /// Reads the GNU `ar` `"/"` symbol table of an archive (`.rlib` / `.a`) and invokes `visit(sym, offset)`
 /// for each entry without reading the rest of the file. Returns the open `File` so callers can seek
 /// directly to matched members.
-fn read_ar_symtab(
-    path: &Path,
-    mut visit: impl FnMut(&str, usize),
-) -> Option<std::fs::File> {
+fn read_ar_symtab(path: &Path, mut visit: impl FnMut(&str, usize)) -> Option<std::fs::File> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let mut head = [0u8; 68];
@@ -675,7 +948,10 @@ fn read_ar_symtab(
     if !name.trim_end().starts_with('/') {
         return None;
     }
-    let size: usize = String::from_utf8_lossy(&head[56..66]).trim().parse().unwrap_or(0);
+    let size: usize = String::from_utf8_lossy(&head[56..66])
+        .trim()
+        .parse()
+        .unwrap_or(0);
     if size < 4 {
         return None;
     }
@@ -729,15 +1005,22 @@ fn ar_members_for_symbols(path: &Path, needed: &BTreeSet<String>) -> Vec<(usize,
 fn sysroot_libdir() -> Option<&'static PathBuf> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let out = Command::new("rustc").args(["--print", "target-libdir"]).output().ok()?;
-        out.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+        let out = Command::new("rustc")
+            .args(["--print", "target-libdir"])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
     })
     .as_ref()
 }
 
 fn native_rlibs(exe: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let Some(profile_dir) = exe.parent() else { return out };
+    let Some(profile_dir) = exe.parent() else {
+        return out;
+    };
     let is_archive = |p: &Path| p.extension().is_some_and(|x| x == "rlib" || x == "a");
     let deps = profile_dir.join("deps");
     if let Ok(rd) = std::fs::read_dir(&deps) {
@@ -751,10 +1034,14 @@ fn native_rlibs(exe: &Path) -> Vec<PathBuf> {
     let build = profile_dir.join("build");
     if let Ok(crates) = std::fs::read_dir(&build) {
         for krate in crates.flatten() {
-            let Ok(hashes) = std::fs::read_dir(krate.path()) else { continue };
+            let Ok(hashes) = std::fs::read_dir(krate.path()) else {
+                continue;
+            };
             for hash in hashes.flatten() {
                 let out_dir = hash.path().join("out");
-                let Ok(files) = std::fs::read_dir(&out_dir) else { continue };
+                let Ok(files) = std::fs::read_dir(&out_dir) else {
+                    continue;
+                };
                 for f in files.flatten() {
                     let p = f.path();
                     if is_archive(&p) {
@@ -796,8 +1083,12 @@ fn v0_crate_hint(sym: &str) -> Option<&str> {
 }
 
 fn rlib_matches_hints(path: &Path, hints: &BTreeSet<String>) -> bool {
-    let Some(stem) = path.file_name().and_then(|n| n.to_str()) else { return false };
-    let Some(rest) = stem.strip_prefix("lib") else { return false };
+    let Some(stem) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(rest) = stem.strip_prefix("lib") else {
+        return false;
+    };
     let crate_part = rest.split('-').next().unwrap_or(rest);
     hints.contains(crate_part) || rest.split('_').next().is_some_and(|p| hints.contains(p))
 }
@@ -809,16 +1100,47 @@ fn rlib_matches_hints(path: &Path, hints: &BTreeSet<String>) -> bool {
 /// Indexes the GNU `ar` `"/"` symbol tables of all native `.rlib` and `.a` archives for `exe`
 /// in a background thread at startup so even a cold first swap resolves dead-stripped dependency
 /// symbols in O(1) without scanning hundreds of archive files.
-fn build_dep_index(exe: &Path) -> HashMap<String, (PathBuf, usize)> {
-    let mut map = HashMap::new();
+fn build_dep_index(exe: &Path) -> DepIndex {
+    let mut paths = Vec::new();
+    let mut entries: Vec<(u64, u32, u32)> = Vec::new();
     for path in native_rlibs(exe) {
+        let at = paths.len() as u32;
+        let mut used = false;
         let _ = read_ar_symtab(&path, |s, off| {
-            if !map.contains_key(s) {
-                map.insert(s.to_string(), (path.clone(), off));
+            if let Ok(off) = u32::try_from(off) {
+                entries.push((DepIndex::hash(s), at, off));
+                used = true;
             }
         });
+        if used {
+            paths.push(path);
+        }
     }
-    map
+    entries.sort_by_key(|e| e.0);
+    entries.dedup_by_key(|e| e.0);
+    entries.shrink_to_fit();
+    DepIndex { paths, entries }
+}
+
+struct DepIndex {
+    paths: Vec<PathBuf>,
+    entries: Vec<(u64, u32, u32)>,
+}
+
+impl DepIndex {
+    fn hash(name: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        name.hash(&mut h);
+        h.finish()
+    }
+
+    fn get(&self, name: &str) -> Option<(PathBuf, usize)> {
+        let key = Self::hash(name);
+        let i = self.entries.binary_search_by_key(&key, |e| e.0).ok()?;
+        let (_, path, off) = self.entries[i];
+        Some((self.paths.get(path as usize)?.clone(), off as usize))
+    }
 }
 
 fn read_ar_member(path: &Path, off: usize) -> Option<Vec<u8>> {
@@ -831,14 +1153,19 @@ fn host_defined_funcs(
     exe: &Path,
     candidates: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    let Some(host) = host else { return BTreeSet::new() };
+    let Some(host) = host else {
+        return BTreeSet::new();
+    };
     let mut out = BTreeSet::new();
     let mut to_lookup = BTreeSet::new();
     for name in candidates {
         if host.exports.contains(name) {
             out.insert(name.clone());
         } else if let Some(entry) = host.looked.get(name) {
-            if entry.as_ref().is_some_and(|s| s.func || s.tls || s.variable) {
+            if entry
+                .as_ref()
+                .is_some_and(|s| s.func || s.tls || s.variable)
+            {
                 out.insert(name.clone());
             }
         } else {
@@ -872,7 +1199,7 @@ fn host_defined_funcs(
 fn pull_native_dep_objects(
     needed: &BTreeSet<String>,
     rlibs: &[PathBuf],
-    dep_index: Option<&HashMap<String, (PathBuf, usize)>>,
+    dep_index: Option<&DepIndex>,
     mut host: Option<&mut HostInfo>,
     exe: &Path,
     tmp: &Path,
@@ -881,7 +1208,12 @@ fn pull_native_dep_objects(
     unresolvable: &mut BTreeSet<String>,
     dep_cache: &mut HashMap<(PathBuf, usize), CachedDep>,
     idx: &mut usize,
-) -> Vec<((PathBuf, usize), PathBuf, BTreeSet<String>, BTreeSet<String>)> {
+) -> Vec<(
+    (PathBuf, usize),
+    PathBuf,
+    BTreeSet<String>,
+    BTreeSet<String>,
+)> {
     let mut remaining = needed.clone();
     let mut added = Vec::new();
     if let Some(index) = dep_index {
@@ -889,10 +1221,10 @@ fn pull_native_dep_objects(
         let mut seen_t: BTreeSet<(PathBuf, usize)> = BTreeSet::new();
         for sym in needed {
             if let Some(loc) = index.get(sym)
-                && !pulled_objs.contains(loc)
+                && !pulled_objs.contains(&loc)
                 && seen_t.insert(loc.clone())
             {
-                targets.push(loc.clone());
+                targets.push(loc);
             }
         }
         let mut prepared: Vec<(
@@ -901,45 +1233,48 @@ fn pull_native_dep_objects(
             BTreeSet<String>,
             BTreeSet<String>,
             BTreeSet<String>,
-        )> =
-            if targets.len() > 1 {
-                std::thread::scope(|s| {
-                    let jobs: Vec<_> = targets
-                        .iter()
-                        .map(|dep_key| {
-                            s.spawn(move || {
-                                let body = read_ar_member(&dep_key.0, dep_key.1)?;
-                                let (unshared, scan) = elf_unshare_for_gc(&body, known).ok()?;
-                                Some((
-                                    dep_key.clone(),
-                                    unshared,
-                                    scan.defined,
-                                    scan.unshareable_names,
-                                    scan.unsafe_ifunc_refs,
-                                ))
-                            })
+        )> = if targets.len() > 1 {
+            std::thread::scope(|s| {
+                let jobs: Vec<_> = targets
+                    .iter()
+                    .map(|dep_key| {
+                        s.spawn(move || {
+                            let body = read_ar_member(&dep_key.0, dep_key.1)?;
+                            let (unshared, scan) = elf_unshare_for_gc(&body, known).ok()?;
+                            Some((
+                                dep_key.clone(),
+                                unshared,
+                                scan.defined,
+                                scan.unshareable_names,
+                                scan.unsafe_ifunc_refs,
+                            ))
                         })
-                        .collect();
-                    jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
-                })
-            } else {
-                targets
-                    .into_iter()
-                    .filter_map(|dep_key| {
-                        let body = read_ar_member(&dep_key.0, dep_key.1)?;
-                        let (unshared, scan) = elf_unshare_for_gc(&body, known).ok()?;
-                        Some((
-                            dep_key,
-                            unshared,
-                            scan.defined,
-                            scan.unshareable_names,
-                            scan.unsafe_ifunc_refs,
-                        ))
                     })
+                    .collect();
+                jobs.into_iter()
+                    .filter_map(|j| j.join().ok().flatten())
                     .collect()
-            };
-        let all_def: BTreeSet<String> =
-            prepared.iter().flat_map(|(_, _, def, _, _)| def.iter().cloned()).collect();
+            })
+        } else {
+            targets
+                .into_iter()
+                .filter_map(|dep_key| {
+                    let body = read_ar_member(&dep_key.0, dep_key.1)?;
+                    let (unshared, scan) = elf_unshare_for_gc(&body, known).ok()?;
+                    Some((
+                        dep_key,
+                        unshared,
+                        scan.defined,
+                        scan.unshareable_names,
+                        scan.unsafe_ifunc_refs,
+                    ))
+                })
+                .collect()
+        };
+        let all_def: BTreeSet<String> = prepared
+            .iter()
+            .flat_map(|(_, _, def, _, _)| def.iter().cloned())
+            .collect();
         let host_funcs = host_defined_funcs(host.as_deref_mut(), exe, &all_def);
         for (dep_key, unshared, def, locals, bad_ifunc) in &mut prepared {
             elf_hide_defined(unshared, &host_funcs);
@@ -990,7 +1325,9 @@ fn pull_native_dep_objects(
             if !pulled_objs.insert(dep_key.clone()) {
                 continue;
             }
-            let Ok((mut unshared, scan)) = elf_unshare_for_gc(&body, known) else { continue };
+            let Ok((mut unshared, scan)) = elf_unshare_for_gc(&body, known) else {
+                continue;
+            };
             let host_funcs = host_defined_funcs(host.as_deref_mut(), exe, &scan.defined);
             elf_hide_defined(&mut unshared, &host_funcs);
             for d in &scan.defined {

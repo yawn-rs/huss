@@ -41,6 +41,59 @@ pub fn ar_objects(data: &[u8]) -> Vec<(String, &[u8])> {
     out
 }
 
+pub fn ar_each_object(path: &Path, mut f: impl FnMut(&str, &[u8])) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)?;
+    if &magic != b"!<arch>\n" {
+        return Ok(());
+    }
+    let mut names: Vec<u8> = Vec::new();
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let mut header = [0u8; 60];
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        let name = String::from_utf8_lossy(&header[..16]).trim_end().to_string();
+        let size: usize = String::from_utf8_lossy(&header[48..58]).trim().parse().unwrap_or(0);
+        let wanted = name == "//" || (name != "/" && !name.starts_with("/SYM64/"));
+        if !wanted {
+            file.seek_relative((size + (size & 1)) as i64)?;
+            continue;
+        }
+        body.clear();
+        body.resize(size, 0);
+        file.read_exact(&mut body)?;
+        if size & 1 == 1 {
+            file.seek_relative(1)?;
+        }
+        if name == "//" {
+            names = body.clone();
+            continue;
+        }
+        let real = match name
+            .strip_prefix('/')
+            .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        {
+            Some(offset) => {
+                let at: usize = offset.parse().unwrap_or(0);
+                let rest = names.get(at..).unwrap_or_default();
+                let end = rest.iter().position(|&b| b == b'/' || b == b'\n').unwrap_or(rest.len());
+                String::from_utf8_lossy(&rest[..end]).into_owned()
+            }
+            None => name.trim_end_matches('/').to_string(),
+        };
+        if real.ends_with(".o") {
+            f(&real, &body);
+        }
+    }
+    Ok(())
+}
+
 /// What an object file defines and refers to
 #[derive(Default)]
 pub struct Scan {
@@ -128,6 +181,9 @@ fn elf_symbols_inner(
     let mut scan = Scan::default();
     let mut patches = Vec::new();
     let mut exports = Vec::new();
+    let mut hides = Vec::new();
+    let mut has_new_tl = false;
+    let mut huss_tl_globals: Vec<(usize, String)> = Vec::new();
     for (_, kind, offset, size, link) in sections.iter().filter(|s| s.1 == 2) {
         let _ = kind;
         let e = Elf { d };
@@ -183,11 +239,12 @@ fn elf_symbols_inner(
                         if vis == 0 {
                             scan.writable.insert(n.clone());
                             if !keep_global_tls {
+                                if n.contains("__HUSS_TL_INNER") {
+                                    huss_tl_globals.push((at, n));
+                                    continue;
+                                }
                                 scan.undefined.insert(n);
                                 patches.push(at);
-    let mut hides = Vec::new();
-    let mut has_new_tl = false;
-    let mut huss_tl_globals: Vec<(usize, String)> = Vec::new();
                                 continue;
                             }
                             scan.defined.insert(n);
@@ -209,9 +266,28 @@ fn elf_symbols_inner(
                             patches.push(at);
                         }
                     }
+                } else if kind == 1
+                    && n.starts_with("__yawn_s_")
+                    && shndx < 0xff00
+                    && sections.get(shndx).is_some_and(|s| s.0.starts_with(".data.rel.ro"))
+                {
+                    let new_here = known.is_some_and(|k| !k.contains(&n));
+                    scan.writable.insert(n.clone());
+                    if new_here {
+                        has_new_tl = true;
+                    } else if !keep_global_tls {
+                        patches.push(at);
+                    }
                 }
                 scan.defined.insert(n);
             }
+        }
+    }
+    for (at, n) in huss_tl_globals {
+        if has_new_tl {
+            scan.defined.insert(n);
+        } else {
+            patches.push(at);
         }
     }
     if rewrite {
@@ -219,6 +295,9 @@ fn elf_symbols_inner(
         // keeps hidden unless told otherwise
         for at in exports {
             d[at + 5] &= !3;
+        }
+        for at in hides {
+            d[at + 5] = (d[at + 5] & !3) | 2;
         }
         for at in patches {
             d[at + 6..at + 8].copy_from_slice(&0u16.to_le_bytes());
@@ -239,10 +318,6 @@ fn elf_symbols_inner(
             let Some(&(_, _, strtab, _, _)) = sections.get(sym_link) else { continue };
             let sym_count = sym_sz / 24;
             let entsize = if *kind == 4 { 24 } else { 16 };
-                                if n.contains("__HUSS_TL_INNER") {
-                                    huss_tl_globals.push((at, n));
-                                    continue;
-                                }
             for i in 0..size / entsize {
                 let at = offset + i * entsize;
                 let Some(r_info) = e.u64(at + 8) else { continue };
@@ -266,39 +341,17 @@ fn elf_symbols_inner(
                 }
                 let sat = sym_off + sym_idx * 24;
                 if e.u16(sat + 6) == Some(0)
-                } else if kind == 1
-                    && n.starts_with("__yawn_s_")
-                    && shndx < 0xff00
-                    && sections.get(shndx).is_some_and(|s| s.0.starts_with(".data.rel.ro"))
-                {
-                    let new_here = known.is_some_and(|k| !k.contains(&n));
-                    scan.writable.insert(n.clone());
-                    if new_here {
-                        has_new_tl = true;
-                    } else if !keep_global_tls {
-                        patches.push(at);
-                    }
                     && let Some(name) = e.u32(sat)
                     && name != 0
                 {
                     scan.unsafe_ifunc_refs.insert(e.cstr(strtab + name));
                 }
-    for (at, n) in huss_tl_globals {
-        if has_new_tl {
-            scan.defined.insert(n);
-        } else {
-            patches.push(at);
-        }
-    }
             }
         }
     }
     Some(scan)
 }
 
-        for at in hides {
-            d[at + 5] = (d[at + 5] & !3) | 2;
-        }
 /// Prepares a pulled dependency object for `--gc-sections` in a shared link:
 /// - Any defined non-local function that already exists in `host_funcs` is rewritten to
 ///   `SHN_UNDEF` (`STB_GLOBAL` + `STV_DEFAULT`), so the library calls the host's copy (directly
@@ -311,24 +364,57 @@ pub fn elf_hide_defined(d: &mut [u8], host_funcs: &BTreeSet<String>) {
     if d.get(..4) != Some(b"\x7fELF") || d.get(4) != Some(&2) {
         return;
     }
-    let (shoff, shentsize, shnum) = {
+    let (shoff, shentsize, shnum, shstrndx) = {
         let e = Elf { d };
-        let (Some(a), Some(b), Some(c)) = (e.u64(0x28), e.u16(0x3a), e.u16(0x3c)) else { return };
-        (a, b, c)
+        let (Some(a), Some(b), Some(c), Some(s)) =
+            (e.u64(0x28), e.u16(0x3a), e.u16(0x3c), e.u16(0x3e))
+        else {
+            return;
+        };
+        (a, b, c, s)
     };
     let mut symtabs = Vec::new();
     let mut undef_patches = Vec::new();
     let mut hide_patches = Vec::new();
+    let mut init_secs: Vec<usize> = Vec::new();
+    let mut init_relas: Vec<usize> = Vec::new();
     {
         let e = Elf { d };
+        let shstr_off = e.u64(shoff + shstrndx * shentsize + 0x18);
         for i in 0..shnum {
             let h = shoff + i * shentsize;
-            if e.u32(h + 4) == Some(2)
+            let sh_type = e.u32(h + 4).unwrap_or(0);
+            if matches!(sh_type, 14 | 15 | 16)
+                || shstr_off.is_some_and(|so| {
+                    e.u32(h).is_some_and(|no| {
+                        let name = e.cstr(so + no);
+                        name.starts_with(".init_array")
+                            || name.starts_with(".fini_array")
+                            || name.starts_with(".preinit_array")
+                            || name.starts_with(".ctors")
+                            || name.starts_with(".dtors")
+                    })
+                })
+            {
+                init_secs.push(i);
+            }
+            if sh_type == 2
                 && let (Some(off), Some(sz), Some(link)) =
                     (e.u64(h + 0x18), e.u64(h + 0x20), e.u32(h + 0x28))
                 && let Some(strtab) = e.u64(shoff + link * shentsize + 0x18)
             {
                 symtabs.push((off, sz, strtab));
+            }
+        }
+        if !init_secs.is_empty() {
+            for i in 0..shnum {
+                let h = shoff + i * shentsize;
+                if e.u32(h + 4) == Some(4)
+                    && let Some(info) = e.u32(h + 0x2c)
+                    && init_secs.contains(&info)
+                {
+                    init_relas.push(i);
+                }
             }
         }
         for (off, sz, strtab) in symtabs {
@@ -375,6 +461,24 @@ pub fn elf_hide_defined(d: &mut [u8], host_funcs: &BTreeSet<String>) {
         }
         if let Some(other) = d.get_mut(at + 5) {
             *other = (*other & !3) | 2;
+        }
+    }
+    for i in init_secs {
+        let h = shoff + i * shentsize;
+        if let Some(s) = d.get_mut(h + 4..h + 8) {
+            s.copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        }
+        if let Some(s) = d.get_mut(h + 8..h + 16) {
+            s.fill(0); // sh_flags = 0 (non-alloc)
+        }
+        if let Some(s) = d.get_mut(h + 0x20..h + 0x28) {
+            s.fill(0); // sh_size = 0
+        }
+    }
+    for i in init_relas {
+        let h = shoff + i * shentsize;
+        if let Some(s) = d.get_mut(h + 0x20..h + 0x28) {
+            s.fill(0); // sh_size = 0
         }
     }
 }
@@ -575,23 +679,36 @@ pub fn elf_names(path: &Path, prefix: &str) -> Option<BTreeSet<String>> {
         }
         found = true;
         let (_, str_offset, str_size, _) = section(link)?;
-        let mut symbols = vec![0u8; size];
-        f.seek(SeekFrom::Start(offset as u64)).ok()?;
-        f.read_exact(&mut symbols).ok()?;
         let mut strings = vec![0u8; str_size];
         f.seek(SeekFrom::Start(str_offset as u64)).ok()?;
         f.read_exact(&mut strings).ok()?;
-        for k in 1..size / 24 {
-            let at = k * 24;
-            let (name, shndx) = (u32_at(&symbols, at)?, u16_at(&symbols, at + 6)?);
-            if shndx == 0 || name == 0 {
-                continue;
+        const CHUNK: usize = 24 * 43690;
+        let mut chunk = vec![0u8; CHUNK.min(size)];
+        let mut done = 0usize;
+        while done < size {
+            let take = CHUNK.min(size - done) / 24 * 24;
+            if take == 0 {
+                break;
             }
-            let rest = strings.get(name..)?;
-            let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-            if rest[..end].starts_with(prefix.as_bytes()) {
-                out.insert(String::from_utf8_lossy(&rest[..end]).into_owned());
+            chunk.resize(take, 0);
+            f.seek(SeekFrom::Start((offset + done) as u64)).ok()?;
+            f.read_exact(&mut chunk).ok()?;
+            for k in 0..take / 24 {
+                if done == 0 && k == 0 {
+                    continue;
+                }
+                let at = k * 24;
+                let (name, shndx) = (u32_at(&chunk, at)?, u16_at(&chunk, at + 6)?);
+                if shndx == 0 || name == 0 {
+                    continue;
+                }
+                let rest = strings.get(name..)?;
+                let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                if rest[..end].starts_with(prefix.as_bytes()) {
+                    out.insert(String::from_utf8_lossy(&rest[..end]).into_owned());
+                }
             }
+            done += take;
         }
     }
     found.then_some(out)
