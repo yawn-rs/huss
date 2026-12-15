@@ -38,27 +38,53 @@ impl KillGroup {
         self.cut.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// SIGKILLs the groups
     pub fn kill(&self) {
         self.cut.store(true, std::sync::atomic::Ordering::SeqCst);
-        let pids = std::mem::take(&mut *self.pids());
-        for pid in pids.into_iter().filter(|p| *p > 0) {
-            kill_group(pid);
+        let pids: Vec<i32> = std::mem::take(&mut *self.pids()).into_iter().filter(|p| *p > 0).collect();
+        for pid in &pids {
+            signal_group(*pid, false);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut alive = pids;
+        while !alive.is_empty() && Instant::now() < deadline {
+            alive.retain(|pid| group_alive(*pid));
+            if !alive.is_empty() {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        for pid in alive {
+            signal_group(pid, true);
         }
     }
 }
 
 #[cfg(unix)]
-fn kill_group(pid: i32) {
+fn signal_group(pid: i32, force: bool) {
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
     // SAFETY: `killpg` takes only integers and reads no memory of ours; a stale pid returns ESRCH.
     unsafe {
-        libc::killpg(pid, libc::SIGKILL);
+        libc::killpg(pid, sig);
     }
 }
 
+#[cfg(unix)]
+fn group_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the group exists
+    unsafe { libc::killpg(pid, 0) == 0 }
+}
+
 #[cfg(not(unix))]
-fn kill_group(pid: i32) {
-    let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output();
+fn signal_group(pid: i32, force: bool) {
+    let mut cmd = Command::new("taskkill");
+    if force {
+        cmd.arg("/F");
+    }
+    let _ = cmd.args(["/T", "/PID", &pid.to_string()]).output();
+}
+
+#[cfg(not(unix))]
+fn group_alive(_pid: i32) -> bool {
+    false
 }
 
 #[cfg(unix)]

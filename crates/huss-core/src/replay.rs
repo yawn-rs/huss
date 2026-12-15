@@ -51,17 +51,30 @@ pub fn shim() -> Option<ExitCode> {
             }
         }
     };
-    let rustc_command = |argv: &[String]| match std::env::var_os(INNER_ENV) {
-        Some(inner) => {
-            let mut c = Command::new(inner);
-            c.args(argv);
-            c
+    let rustc_command = |argv: &[String]| {
+        let mut c = match std::env::var_os(INNER_ENV) {
+            Some(inner) => {
+                let mut c = Command::new(inner);
+                c.args(argv);
+                c
+            }
+            None => {
+                let mut c = Command::new(&argv[0]);
+                c.args(&argv[1..]);
+                c
+            }
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                c.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    Ok(())
+                });
+            }
         }
-        None => {
-            let mut c = Command::new(&argv[0]);
-            c.args(&argv[1..]);
-            c
-        }
+        c
     };
     if let Some(hot) = hot {
         // the copy that can be swapped is compiled first: a function it does not compile with (a
@@ -82,6 +95,9 @@ pub fn shim() -> Option<ExitCode> {
                 group_logs = groups;
             }
             crate::split::Outcome::Invalid(errors) => {
+            crate::split::Outcome::Killed(sig) => {
+                return Some(ExitCode::from((128 + sig) as u8));
+            }
                 for e in &errors {
                     eprintln!("huss: syntax error in {e}");
                 }
@@ -134,6 +150,13 @@ pub fn shim() -> Option<ExitCode> {
         let status = child.wait();
         if let Some(file) = std::env::var_os("HUSS_TIMES") {
             use std::io::Write;
+        #[cfg(unix)]
+        if let Ok(s) = &status {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(sig) = s.signal() {
+                return Some(ExitCode::from((128 + sig) as u8));
+            }
+        }
             let name = run_argv.iter().position(|a| a == "--crate-name").and_then(|i| run_argv.get(i + 1)).cloned().unwrap_or_default();
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
                 let _ = writeln!(f, "{name} {:.2}", started.elapsed().as_secs_f32());

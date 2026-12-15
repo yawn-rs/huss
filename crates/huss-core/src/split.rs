@@ -105,6 +105,7 @@ pub fn compile(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> Com
             (a.ends_with(".rs") && !a.starts_with('-') && !matches!(argv[i - 1].as_str(), "--extern" | "-L"))
                 .then(|| PathBuf::from(a))
         })
+    Killed(i32),
         && let Ok(mut text) = std::fs::read_to_string(&root)
         && !text.ends_with(START)
     {
@@ -175,7 +176,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     let mut failed: Option<Vec<String>> = None;
     let mut product: BTreeMap<String, u64> = BTreeMap::new();
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let (tx, rx) = std::sync::mpsc::channel::<(String, bool, Vec<String>, u64)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(String, bool, Option<i32>, Vec<String>, u64)>();
     let mut running = 0usize;
     let text_hash = |paths: &[PathBuf], extra: &[u64], argv: &[String]| -> u64 {
         use std::hash::{Hash, Hasher};
@@ -184,6 +185,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
         extra.hash(&mut h);
         for w in argv.windows(2) {
             if w[0] == "--extern"
+    let mut killed: Option<i32> = None;
                 && let Some((_, path)) = w[1].split_once('=')
                 && let Ok(meta) = std::fs::metadata(path)
             {
@@ -232,14 +234,14 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
                     running += 1;
                     scope.spawn(move || {
                         if fresh {
-                            let _ = tx.send((name, true, Vec::new(), product_hash(&out)));
+                            let _ = tx.send((name, true, None, Vec::new(), product_hash(&out)));
                             return;
                         }
                         let began = std::time::Instant::now();
                         let mut cmd = rustc(&a);
                         cmd.stderr(Stdio::piped());
                         let Ok(output) = cmd.output() else {
-                            let _ = tx.send((name, false, vec!["huss: cannot run rustc".to_string()], 0));
+                            let _ = tx.send((name, false, None, vec!["huss: cannot run rustc".to_string()], 0));
                             return;
                         };
                         let lines: Vec<String> = String::from_utf8_lossy(&output.stderr)
@@ -253,20 +255,30 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
                             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
                                 let _ = writeln!(f, "{name} {:.2}", began.elapsed().as_secs_f32());
                             }
+                        #[cfg(unix)]
+                        let sig = {
+                            use std::os::unix::process::ExitStatusExt;
+                            output.status.signal()
+                        };
+                        #[cfg(not(unix))]
+                        let sig: Option<i32> = None;
                         }
                         if ok {
                             let _ = std::fs::write(&stamp, key.to_string());
                         }
-                        let _ = tx.send((name, ok, lines, if ok { product_hash(&out) } else { 0 }));
+                        let _ = tx.send((name, ok, sig, lines, if ok { product_hash(&out) } else { 0 }));
                     });
                 }
             }
             if running == 0 {
                 break;
             }
-            let Ok((name, ok, lines, hash)) = rx.recv() else { break };
+            let Ok((name, ok, sig, lines, hash)) = rx.recv() else { break };
             running -= 1;
-            if ok {
+            if let Some(s) = sig {
+                killed = Some(s);
+                failed.get_or_insert_with(Vec::new);
+            } else if ok {
                 product.insert(name.clone(), hash);
                 done.insert(name);
             } else {
@@ -284,6 +296,9 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     named.extend(["-L".into(), format!("dependency={}", out_dir.display())]);
     for c in &groups {
         named.extend(["--extern".into(), format!("{}={}", c.name, rlib(&c.name).display())]);
+    }
+    if let Some(s) = killed {
+        return Outcome::Killed(s);
     }
     if let Ok(mut text) = std::fs::read_to_string(&facade.root_file) {
         text.push_str(START);

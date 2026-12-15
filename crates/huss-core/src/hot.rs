@@ -75,6 +75,49 @@ fn terminal_rows() -> usize {
 #[cfg(unix)]
 static PINNED_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(unix)]
+static STOP_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn on_stop_signal(_: libc::c_int) {
+    let fd = STOP_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+    }
+}
+
+#[cfg(unix)]
+fn stop_on_signals(kill: Arc<KillGroup>) {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    STOP_FD.store(fds[1], std::sync::atomic::Ordering::Relaxed);
+    let read_end = fds[0];
+    std::thread::spawn(move || {
+        let mut byte = 0u8;
+        loop {
+            let n = unsafe { libc::read(read_end, (&mut byte as *mut u8).cast(), 1) };
+            if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        kill.kill();
+        let rows = PINNED_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        if rows > 0 {
+            let text = format!("\x1b7\x1b[{rows};1H\x1b[K\x1b[r\x1b8\n");
+            unsafe { libc::write(2, text.as_ptr().cast(), text.len()) };
+        }
+        unsafe { libc::_exit(130) };
+    });
+    unsafe {
+        libc::signal(libc::SIGINT, on_stop_signal as *const () as usize);
+        libc::signal(libc::SIGTERM, on_stop_signal as *const () as usize);
+        libc::signal(libc::SIGHUP, on_stop_signal as *const () as usize);
+    }
+}
+
 struct Pinned {
     rows: usize,
 }
@@ -280,6 +323,7 @@ fn mirror_tree(pkg: &str, root_file: &Path, copy: &Path) -> std::io::Result<Path
             if path.extension().is_some_and(|x| x == "rs") {
                 let mut text = mirrored(pkg, src_dir, &path)?;
                 if path == root_file {
+                    text = huss_transform::lift_unsafe_ban(text);
                     text.push_str(START);
                 }
                 write_if_changed(&out, text.as_bytes())?;
@@ -366,7 +410,6 @@ pub fn rewrite(argv: &mut Vec<String>) -> Option<Rewritten> {
         argv.push("-L".into());
         argv.push(format!("dependency={}", dir.display()));
     }
-                    text = huss_transform::lift_unsafe_ban(text);
     if argv.windows(2).any(|w| w[0] == "--crate-type" && w[1] == "bin") && cfg!(target_os = "linux")
     {
         // the libraries of a swap resolve the program's own functions and statics by name
@@ -577,6 +620,7 @@ impl Hot {
         if !tty {
             say("building");
         }
+        let mut pinned: Option<Pinned> = None;
         let run = cargo::run_with(&args, &self.ws, &self.kill, &self.env, |p| match p {
             Parsed::Progress { done, total, running } => {
                 if tty {
@@ -627,7 +671,6 @@ impl Hot {
         self.native.set_app_exe(&exe);
         self.native.reset(&self.run_dir);
         self.exe = exe;
-        let mut pinned: Option<Pinned> = None;
         self.splits = crate::split::load_plans(&self.hot);
         self.snapshot();
         say(format!("built in {:.1}s", t.elapsed().as_secs_f32()));
@@ -1551,7 +1594,12 @@ pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
         program_args,
         lane: Arc::new(Mutex::new(lane)),
         env,
-        kill: Arc::new(KillGroup::default()),
+        kill: {
+            let kill = Arc::new(KillGroup::default());
+            #[cfg(unix)]
+            stop_on_signals(kill.clone());
+            kill
+        },
         native: Native::new(),
         exe: PathBuf::new(),
         state: BTreeMap::new(),
