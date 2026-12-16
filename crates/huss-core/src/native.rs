@@ -578,9 +578,11 @@ impl Native {
             let link = |ld: Option<&str>| {
                 if ld == Some("mold") && !cfg!(target_os = "macos") {
                     let mut m = Command::new("mold");
-                    m.args(["-shared", "-Bsymbolic", "--gc-sections", "-o"])
-                        .arg(&out)
-                        .args(objs);
+                    m.args(["-shared", "-Bsymbolic", "--gc-sections"]);
+                    if std::env::var_os("HUSS_EMIT_RELOCS").is_some() {
+                        m.arg("--emit-relocs");
+                    }
+                    m.arg("-o").arg(&out).args(objs);
                     if let Some(s) = stubs {
                         m.arg(s);
                     }
@@ -594,6 +596,9 @@ impl Native {
                     cc.args(["-dynamiclib", "-undefined", "dynamic_lookup", "-o"]);
                 } else {
                     cc.args(["-shared", "-Wl,-Bsymbolic", "-Wl,--gc-sections"]);
+                    if std::env::var_os("HUSS_EMIT_RELOCS").is_some() {
+                        cc.arg("-Wl,--emit-relocs");
+                    }
                     if let Some(ld) = ld {
                         cc.arg(format!("-fuse-ld={ld}"));
                     }
