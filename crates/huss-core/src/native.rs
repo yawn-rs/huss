@@ -635,7 +635,15 @@ impl Native {
             let rlibs = self.rlibs.get_or_insert_with(|| native_rlibs(&exe)).clone();
             let host_sys_imports = self
                 .host_sys_imports
-                .get_or_insert_with(|| elf_dynsym_undef(&exe).unwrap_or_default())
+                .get_or_insert_with(|| {
+                    let mut imports = elf_dynsym_undef(&exe).unwrap_or_default();
+                    // Provided by the ELF dynamic loader (`ld-linux`); a PIE executable uses
+                    // initial-exec TLS and may not reference it in its own `.dynsym`, whereas
+                    // `-fPIC` shared libraries using general-dynamic TLS always do.
+                    imports.insert("__tls_get_addr".to_string());
+                    imports.insert("___tls_get_addr".to_string());
+                    imports
+                })
                 .clone();
             let pre_missing = self.unresolved_dep(&defined, &undefined, &host_sys_imports);
             if !pre_missing.is_empty() {
