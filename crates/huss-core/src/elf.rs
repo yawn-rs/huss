@@ -521,6 +521,27 @@ pub fn elf_dynsym_undef(path: &Path) -> Option<BTreeSet<String>> {
         if kind != 11 {
             continue;
         }
+        // Only undefined symbols actually referenced by a dynamic relocation (`.rela.dyn`,
+        // `.rela.plt`, etc.) are resolved by `dlopen`. `mold --gc-sections` can leave
+        // unreferenced `SHN_UNDEF` entries in `.dynsym` after discarding the sections that
+        // referenced them (e.g. unshared `thread_local!` `__HUSS_TL_INNER` helpers).
+        let mut referenced = std::collections::HashSet::new();
+        for r in 0..shnum {
+            let (rkind, roff, rsize, rlink) = section(r)?;
+            if rlink != i || !matches!(rkind, 4 | 9) {
+                continue;
+            }
+            let entsize = if rkind == 4 { 24 } else { 16 };
+            let mut rels = vec![0u8; rsize];
+            f.seek(SeekFrom::Start(roff as u64)).ok()?;
+            f.read_exact(&mut rels).ok()?;
+            for k in 0..rsize / entsize {
+                let sym_idx = u64_at(&rels, k * entsize + 8)? >> 32;
+                if sym_idx != 0 {
+                    referenced.insert(sym_idx);
+                }
+            }
+        }
         let (_, str_offset, str_size, _) = section(link)?;
         let mut symbols = vec![0u8; size];
         f.seek(SeekFrom::Start(offset as u64)).ok()?;
@@ -529,6 +550,9 @@ pub fn elf_dynsym_undef(path: &Path) -> Option<BTreeSet<String>> {
         f.seek(SeekFrom::Start(str_offset as u64)).ok()?;
         f.read_exact(&mut strings).ok()?;
         for k in 1..size / 24 {
+            if !referenced.contains(&k) {
+                continue;
+            }
             let at = k * 24;
             let (name, shndx) = (u32_at(&symbols, at)?, u16_at(&symbols, at + 6)?);
             if shndx != 0 || name == 0 || symbols.get(at + 4).is_some_and(|i| i >> 4 == 2) {
@@ -1120,6 +1144,32 @@ pub extern "C" fn use_both() -> bool {
             defined.contains("__yawn_s_test_ADDED_0"),
             "new LocalKey should stay defined in the shared library: {defined:?}"
         );
+
+        // Also verify with `mold` when installed: mold --gc-sections leaves unreferenced
+        // SHN_UNDEF entries in `.dynsym`, which `elf_dynsym_undef` must ignore.
+        if Command::new("mold").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let so_mold = dir.join("out_mold.so");
+            let link = Command::new("mold")
+                .args(["-shared", "-Bsymbolic", "--gc-sections", "-o"])
+                .arg(&so_mold)
+                .args(&objs)
+                .output()
+                .unwrap();
+            assert!(
+                link.status.success(),
+                "mold link failed: {}",
+                String::from_utf8_lossy(&link.stderr)
+            );
+            let undef = elf_dynsym_undef(&so_mold).unwrap();
+            assert!(
+                undef.contains("__yawn_s_test_EXISTING_0"),
+                "mold: existing LocalKey should remain undefined to bind to host: {undef:?}"
+            );
+            assert!(
+                !undef.iter().any(|s| s.contains("__HUSS_TL_INNER")),
+                "mold: unreferenced __HUSS_TL_INNER in .dynsym must not be reported: {undef:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
