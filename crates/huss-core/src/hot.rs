@@ -1153,6 +1153,7 @@ impl Hot {
         //   exported const/macro changes). A plain body-only swap of a library like `shared` does
         //   NOT rebuild its dependents, so persisting its `.rmeta` would collide with the old copy
         //   referenced by sibling workspace crates.
+        self.pkg_rebuilt.retain(|k, _| rebuilt.contains_key(k));
         for (k, v) in rebuilt {
             let is_member = self.members.iter().any(|m| m.name == k);
             if !is_member || changed.contains(&k) || const_producers.contains(&k) {
@@ -1651,15 +1652,15 @@ impl Hot {
                     }
                 }
                 for (dep, path) in rebuilt {
+                    if !ws_deps.contains(dep) {
+                        continue;
+                    }
                     if let Some(dir) = path.parent() {
                         let l = format!("dependency={}", dir.display());
                         if !rec.argv.windows(2).any(|w| w[0] == "-L" && w[1] == l) {
                             rec.argv.push("-L".into());
                             rec.argv.push(l);
                         }
-                    }
-                    if !ws_deps.contains(dep) {
-                        continue;
                     }
                     let name = dep.replace('-', "_");
                     let mut found = false;
@@ -1734,6 +1735,12 @@ impl Hot {
                 self.native
                     .link_parts(&c.name, &[(rlib.clone(), false)], &self.run_dir)
                     .map_err(|e| Swap::Restart(format!("{e:?}")))?;
+            }
+            // Any previously-rebuilt sub-crate that transitively depends on `c.name` now holds a
+            // stale `.rmeta` pointing at the overwritten SVH of `c.name`; evict it so later crates
+            // don't try to load an `.rmeta` whose upstream SVH no longer exists on disk.
+            for stale in below(&BTreeSet::from([c.name.clone()])) {
+                rebuilt.remove(&stale);
             }
             let meta = rlib.with_extension("rmeta");
             rebuilt.insert(c.name.clone(), if meta.is_file() { meta } else { rlib });
