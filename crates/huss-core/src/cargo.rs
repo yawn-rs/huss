@@ -102,6 +102,7 @@ pub struct Diagnostic {
     pub message: String,
     pub location: Option<Location>,
     pub code: Option<String>,
+    pub rendered: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,17 +156,26 @@ pub fn parse_json_line(line: &str) -> Option<Parsed> {
                 }
             }
             if level == Level::Error && !message.starts_with("linking with") {
-                let extra: Vec<String> = m
-                    .get("children")
+                let mut extra: Vec<String> = m
+                    .get("spans")
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
-                    .filter_map(|c| c.get("message")?.as_str())
-                    .filter(|t| !t.is_empty())
+                    .filter_map(|s| s.get("label")?.as_str())
+                    .filter(|t| !t.is_empty() && *t != message)
                     .map(str::to_string)
                     .collect();
+                extra.extend(
+                    m.get("children")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c.get("message")?.as_str())
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string),
+                );
                 if !extra.is_empty() {
-                    message = format!("{message}\n{}", extra.join("\n"));
+                    message = format!("{message} ({})", extra.join("; "));
                 }
             }
             // Summary lines ("aborting due to ...", "2 warnings emitted") aren't diagnostics.
@@ -191,7 +201,8 @@ pub fn parse_json_line(line: &str) -> Option<Parsed> {
                 .and_then(|c| c.get("code"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            Some(Parsed::Diagnostic(Diagnostic { level, message, location, code }))
+            let rendered = m.get("rendered").and_then(Value::as_str).map(str::to_string);
+            Some(Parsed::Diagnostic(Diagnostic { level, message, location, code, rendered }))
         }
         "compiler-artifact" => {
             let t = v.get("target")?;
@@ -331,7 +342,7 @@ pub fn run_with(
     // `--` hands the rest to rustc, so cargo's own flag has to come before it
     let split = args.iter().position(|a| *a == "--").unwrap_or(args.len());
     cmd.args(&args[..split])
-        .arg("--message-format=json")
+        .arg("--message-format=json-diagnostic-rendered-ansi")
         .args(&args[split..])
         .current_dir(cwd)
         .envs(env.iter().map(|(k, v)| (k, v)))

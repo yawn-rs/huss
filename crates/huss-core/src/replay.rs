@@ -448,8 +448,8 @@ fn manifest_stamp(root: &Path) -> u64 {
     files.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for f in files {
-        match std::fs::metadata(&f) {
-            Ok(m) => (f, m.modified().ok(), m.len()).hash(&mut h),
+        match std::fs::read(&f) {
+            Ok(bytes) => (f, bytes).hash(&mut h),
             Err(_) => f.hash(&mut h),
         }
     }
@@ -505,18 +505,23 @@ pub fn run_recorded(
     kill.release(pid);
     let out = out?;
     let failed = !out.status.success();
+    let mut had_diag = false;
     for line in String::from_utf8_lossy(&out.stderr).lines() {
-        if line.contains("\"$message_type\":\"diagnostic\"")
-            && let Some(p) =
+        if line.contains("\"$message_type\":\"diagnostic\"") {
+            if let Some(p) =
                 parse_json_line(&format!(r#"{{"reason":"compiler-message","message":{line}}}"#))
-        {
-            on(&p);
+            {
+                if matches!(&p, Parsed::Diagnostic(d) if d.level == crate::event::Level::Error) {
+                    had_diag = true;
+                }
+                on(&p);
+            }
         } else if failed && !line.trim().is_empty() {
             // a crash or an IO error has no JSON; without these the failure reads as empty
             on(&Parsed::Other(line.to_string()));
         }
     }
-    if failed {
+    if failed && !had_diag {
         on(&Parsed::Other(format!("rustc ({}) {}", argv[0], out.status)));
     }
     Ok(!failed)
