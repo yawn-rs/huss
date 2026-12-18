@@ -1484,18 +1484,34 @@ impl Hot {
                 }
             }
         }
-        if !definers.is_empty() {
-            // Ensure every sub-crate between a `definer` and ANY crate in `wanted_names` is also
-            // rebuilt, so no crate in `wanted_names` can see a changed constant through an older copy
-            let mut over: BTreeSet<String> = definers.clone();
+        {
+            // Ensure every sub-crate between any upstream crate being rebuilt now (or already in
+            // `rebuilt`, e.g. a newly added `pub fn` from an earlier save) and any downstream
+            // crate in `wanted_names` is also rebuilt, so `use_rebuilt` does not fall back to an
+            // older copy of the upstream crate and hide its new/changed API or constant.
+            let mut over_wanted: BTreeSet<String> =
+                definers.iter().chain(wanted_names.iter()).cloned().collect();
             loop {
-                let before = over.len();
+                let before = over_wanted.len();
                 for c in now.iter().filter(|c| !c.facade) {
-                    if c.deps.iter().any(|d| over.contains(d)) {
-                        over.insert(c.name.clone());
+                    if c.deps.iter().any(|d| over_wanted.contains(d)) {
+                        over_wanted.insert(c.name.clone());
                     }
                 }
-                if over.len() == before {
+                if over_wanted.len() == before {
+                    break;
+                }
+            }
+            let mut over_all: BTreeSet<String> =
+                over_wanted.iter().chain(rebuilt.keys()).cloned().collect();
+            loop {
+                let before = over_all.len();
+                for c in now.iter().filter(|c| !c.facade) {
+                    if c.deps.iter().any(|d| over_all.contains(d)) {
+                        over_all.insert(c.name.clone());
+                    }
+                }
+                if over_all.len() == before {
                     break;
                 }
             }
@@ -1505,7 +1521,9 @@ impl Hot {
                 if let Some(part) = now.iter().find(|q| q.name == u) {
                     for d in &part.deps {
                         if seen.insert(d.clone()) {
-                            if over.contains(d) {
+                            if over_wanted.contains(d)
+                                || (over_all.contains(d) && !rebuilt.contains_key(d))
+                            {
                                 wanted_names.insert(d.clone());
                             }
                             todo.push(d.clone());
