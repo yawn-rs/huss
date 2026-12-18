@@ -250,6 +250,10 @@ fn elf_symbols_inner(
                             scan.defined.insert(n);
                             continue;
                         }
+                        if n.contains("__HUSS_TL_INNER") {
+                            scan.defined.insert(n);
+                            continue;
+                        }
                         scan.unshareable = true;
                         scan.reasons.push(format!("tls {n}"));
                         scan.unshareable_names.insert(n.clone());
@@ -835,10 +839,26 @@ impl Sections {
 pub fn elf_exports(path: &Path) -> Option<(BTreeSet<String>, Option<(String, u64)>)> {
     let mut sections = Sections::open(path)?;
     let symbols = sections.symbols(11)?;
-    let anchor = symbols
-        .iter()
-        .find(|(_, value, _, info, _)| info & 0xf == 2 && info >> 4 == 1 && *value != 0)
-        .map(|(n, v, ..)| (n.clone(), *v));
+    let is_global_func = |(_, value, _, info, _): &&(String, u64, u64, u8, usize)| {
+        info & 0xf == 2 && info >> 4 == 1 && *value != 0
+    };
+    // Prefer a CRT/runtime symbol that only lives in the host executable and can never be defined
+    // inside a swapped `.so` (otherwise PC-relative `lea anchor(%rip)` in `stubs.o` resolves to
+    // the `.so`'s own copy instead of the host executable's address, causing SIGSEGV).
+    let anchor = ["_start", "__huss_on_swap_register", "rust_eh_personality", "main"]
+        .into_iter()
+        .find_map(|preferred| {
+            symbols
+                .iter()
+                .find(|s| is_global_func(s) && s.0 == preferred)
+                .map(|(n, v, ..)| (n.clone(), *v))
+        })
+        .or_else(|| {
+            symbols
+                .iter()
+                .find(|s| is_global_func(s))
+                .map(|(n, v, ..)| (n.clone(), *v))
+        });
     Some((symbols.into_iter().map(|s| s.0).collect(), anchor))
 }
 
@@ -1075,6 +1095,14 @@ pub static EXISTING: ::std::thread::LocalKey<::std::cell::Cell<bool>> = {
     __HUSS_TL_INNER
 };
 
+#[unsafe(export_name = "__yawn_s_test_EXISTING_DROP_0")]
+pub static EXISTING_DROP: ::std::thread::LocalKey<::std::cell::RefCell<Vec<u64>>> = {
+    ::std::thread_local! {
+        static __HUSS_TL_INNER: ::std::cell::RefCell<Vec<u64>> = const { ::std::cell::RefCell::new(Vec::new()) };
+    }
+    __HUSS_TL_INNER
+};
+
 #[unsafe(export_name = "__yawn_s_test_ADDED_0")]
 pub static ADDED: ::std::thread::LocalKey<::std::cell::Cell<bool>> = {
     ::std::thread_local! {
@@ -1085,7 +1113,9 @@ pub static ADDED: ::std::thread::LocalKey<::std::cell::Cell<bool>> = {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn use_both() -> bool {
-    EXISTING.with(|c| c.get()) || ADDED.with(|c| c.get())
+    EXISTING.with(|c| c.get())
+        || EXISTING_DROP.with(|v| !v.borrow().is_empty())
+        || ADDED.with(|c| c.get())
 }
 "#,
         )
@@ -1112,7 +1142,12 @@ pub extern "C" fn use_both() -> bool {
         assert!(status.success(), "rustc failed");
 
         let data = std::fs::read(&rlib).unwrap();
-        let known: BTreeSet<String> = ["__yawn_s_test_EXISTING_0".to_string()].into_iter().collect();
+        let known: BTreeSet<String> = [
+            "__yawn_s_test_EXISTING_0".to_string(),
+            "__yawn_s_test_EXISTING_DROP_0".to_string(),
+        ]
+        .into_iter()
+        .collect();
         let mut objs = Vec::new();
         for (i, (_, body)) in ar_objects(&data).into_iter().enumerate() {
             let (unshared, _scan) = elf_unshare(body, Some(&known)).unwrap();

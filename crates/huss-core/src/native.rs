@@ -33,6 +33,8 @@ pub struct Native {
     dep_cache: HashMap<(PathBuf, usize), CachedDep>,
     key_deps: HashMap<String, Vec<(PathBuf, usize)>>,
     key_extra_undef: HashMap<String, BTreeSet<String>>,
+    /// Dynamic symbols exported by previously linked `.so` libraries (loaded with RTLD_GLOBAL)
+    loaded_exports: HashMap<String, BTreeSet<String>>,
 }
 
 struct CachedDep {
@@ -105,6 +107,7 @@ impl Native {
         let _ = std::fs::create_dir_all(dev_dir);
         let _ = std::fs::write(dev_dir.join("native.json"), "[]");
         self.list.clear();
+        self.loaded_exports.clear();
     }
 
     /// The program keeps some symbols to itself (hidden ones, which are the C code of a library and
@@ -258,6 +261,7 @@ impl Native {
 
     fn unresolved_dep(
         &self,
+        key: &str,
         defined: &BTreeSet<String>,
         undefined: &BTreeSet<String>,
         host_sys_imports: &BTreeSet<String>,
@@ -272,6 +276,10 @@ impl Native {
                     && !host.exports.contains(*n)
                     && !host_sys_imports.contains(*n)
                     && !matches!(host.looked.get(*n), Some(Some(_)))
+                    && !self
+                        .loaded_exports
+                        .iter()
+                        .any(|(k, exps)| k != key && exps.contains(*n))
             })
             .cloned()
             .collect()
@@ -645,7 +653,7 @@ impl Native {
                     imports
                 })
                 .clone();
-            let pre_missing = self.unresolved_dep(&defined, &undefined, &host_sys_imports);
+            let pre_missing = self.unresolved_dep(key, &defined, &undefined, &host_sys_imports);
             if !pre_missing.is_empty() {
                 let dep_idx_guard = self.dep_index.as_ref().and_then(|s| s.lock().ok());
                 let dep_idx_ref = dep_idx_guard.as_ref().and_then(|g| g.as_ref());
@@ -728,7 +736,7 @@ impl Native {
                     }
                 }
                 let missing_from_host: BTreeSet<String> = self
-                    .unresolved_dep(&defined, &so_undef, &host_sys_imports)
+                    .unresolved_dep(key, &defined, &so_undef, &host_sys_imports)
                     .into_iter()
                     .filter(|n| !unresolvable.contains(n))
                     .collect();
@@ -790,7 +798,7 @@ impl Native {
                 }
             }
             if let Some(so_undef) = elf_dynsym_undef(&out) {
-                let leftover = self.unresolved_dep(&defined, &so_undef, &host_sys_imports);
+                let leftover = self.unresolved_dep(key, &defined, &so_undef, &host_sys_imports);
                 if let Some(sym) = leftover.first() {
                     let _ = std::fs::remove_file(&out);
                     if std::env::var_os("HUSS_KEEP_OBJECTS").is_none() {
@@ -819,6 +827,9 @@ impl Native {
             }
             d != key
         });
+        if let Some((exps, _)) = elf_exports(&out) {
+            self.loaded_exports.insert(key.to_string(), exps);
+        }
         self.list.push((key.to_string(), out));
         let list: Vec<String> = self
             .list
