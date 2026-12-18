@@ -74,6 +74,7 @@ fn argv_for(base: &[String], root: &Path, name: &str, file: &Path, deps: &[(Stri
     }
     out.extend(["--crate-name".into(), name.into(), "--crate-type".into(), "rlib".into()]);
     out.push("--emit=metadata,link".into());
+    out.push("--cap-lints=allow".into());
     out.extend(["-C".into(), "codegen-units=1".into()]);
     let meta = value(base, "-C")
         .filter(|v| v.starts_with("metadata="))
@@ -641,9 +642,13 @@ pub fn set_products(hot: &Path, pkg: &str) {
     if let Ok(mut f) = FACADE_OUT.lock() {
         *f = Some(dir);
     }
+    if let Ok(mut f) = NATIVE_TMP.lock() {
+        *f = Some(hot.join("native-tmp"));
+    }
 }
 
 static FACADE_OUT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static NATIVE_TMP: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 pub fn product(lane: &mut crate::replay::Lane, name: &str) -> Option<PathBuf> {
     if let Some(rec) = lane.recorded(name) {
@@ -666,19 +671,34 @@ pub fn product(lane: &mut crate::replay::Lane, name: &str) -> Option<PathBuf> {
             }
         }
     }
-    let root = FACADE_OUT.lock().ok()?.clone()?;
-    let mut dirs = vec![root.clone()];
-    if let Ok(rd) = std::fs::read_dir(&root) {
-        dirs.extend(rd.flatten().map(|e| e.path().join("out")));
-    }
-    for dir in dirs {
-        let rmeta = dir.join(format!("lib{name}-huss.rmeta"));
-        let rlib = dir.join(format!("lib{name}-huss.rlib"));
-        if rmeta.is_file() {
-            return Some(rmeta);
+    if let Some(root) = FACADE_OUT.lock().ok().and_then(|g| g.clone()) {
+        let mut dirs = vec![root.clone()];
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            dirs.extend(rd.flatten().map(|e| e.path().join("out")));
         }
-        if rlib.is_file() {
-            return Some(rlib);
+        for dir in dirs {
+            let rmeta = dir.join(format!("lib{name}-huss.rmeta"));
+            let rlib = dir.join(format!("lib{name}-huss.rlib"));
+            if rmeta.is_file() {
+                return Some(rmeta);
+            }
+            if rlib.is_file() {
+                return Some(rlib);
+            }
+        }
+    }
+    // A sub-crate created by an earlier swap (e.g. a new file) was never built by cargo, so its
+    // only artifact lives in `native-tmp/<name>/`
+    if let Some(tmp) = NATIVE_TMP.lock().ok().and_then(|g| g.clone()) {
+        let dir = tmp.join(name);
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            if let Some(rmeta) = files.iter().find(|p| p.extension().is_some_and(|x| x == "rmeta")) {
+                return Some(rmeta.clone());
+            }
+            if let Some(rlib) = files.iter().find(|p| p.extension().is_some_and(|x| x == "rlib")) {
+                return Some(rlib.clone());
+            }
         }
     }
     None

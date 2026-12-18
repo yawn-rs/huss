@@ -500,14 +500,14 @@ fn members(ws: &Path) -> Result<(PathBuf, Vec<Member>), HotError> {
     Ok((root, list))
 }
 
-fn build_runtime(hot: &Path) -> Result<PathBuf, HotError> {
+fn build_runtime(hot: &Path) -> Result<(PathBuf, bool), HotError> {
     let dir = hot.join("rt");
     let src = dir.join("huss_runtime.rs");
     let rlib = dir.join("libhuss_runtime.rlib");
     let stamp = dir.join("stamp");
     let key = format!("{:016x}", hash_of(runtime_source()));
     if rlib.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|s| s == key) {
-        return Ok(rlib);
+        return Ok((rlib, false));
     }
     std::fs::create_dir_all(&dir).map_err(|e| HotError::new(e.to_string()))?;
     std::fs::write(&src, runtime_source()).map_err(|e| HotError::new(e.to_string()))?;
@@ -524,7 +524,7 @@ fn build_runtime(hot: &Path) -> Result<PathBuf, HotError> {
         )));
     }
     let _ = std::fs::write(&stamp, key);
-    Ok(rlib)
+    Ok((rlib, true))
 }
 
 struct Run {
@@ -595,8 +595,8 @@ struct Hot {
     generic_changed: BTreeSet<String>,
     /// The generic functions whose bodies changed, by name
     generic_names: BTreeSet<String>,
-    /// Constants and macros an edit changed: the code that uses them is built again
-    changed_names: BTreeSet<String>,
+    /// Constants, macros and types an edit changed, by package
+    changed_names: BTreeMap<String, BTreeSet<String>>,
     /// The groups of a split package that a change of layout was built into together
     layout_set: BTreeMap<String, BTreeSet<String>>,
     /// What the manifests and build scripts said when the program was built, without comments and blank lines
@@ -606,6 +606,13 @@ struct Hot {
     layout_names: BTreeMap<String, BTreeSet<String>>,
     /// The packages that are compiled as several crates, with those
     splits: BTreeMap<String, Vec<crate::split::Part>>,
+    /// Metadata of workspace packages (and their split sub-crates) rebuilt in earlier swaps,
+    /// so later swaps of dependent packages keep seeing the updated constants and macros
+    pkg_rebuilt: BTreeMap<String, PathBuf>,
+    /// Owner `.rs` files marked dirty by a watched non-`.rs` asset change (force fresh rustc)
+    asset_owners: BTreeSet<PathBuf>,
+    /// Non-`.rs` asset files changed in the current batch (used to re-run matching build.rs checks)
+    changed_assets: BTreeSet<PathBuf>,
 }
 
 impl Hot {
@@ -649,8 +656,7 @@ impl Hot {
                 }
             }
             Parsed::Diagnostic(d) if d.level == Level::Error => {
-                let at = d.location.as_ref().map(|l| format!("  {}:{}", l.file, l.line)).unwrap_or_default();
-                errors.push(format!("{}{at}", d.message));
+                errors.push(format_diag(d));
             }
             _ => {}
         })
@@ -658,9 +664,7 @@ impl Hot {
         if pinned.take().is_none() && tty {
             eprint!("\r\x1b[K");
         }
-        for e in &errors {
-            say(format!("error: {}", self.real_path(e)));
-        }
+        self.print_errors(&errors);
         if !run.ok {
             for l in run.other.iter().rev().take(80).rev() {
                 say(l);
@@ -670,6 +674,7 @@ impl Hot {
         let exe = exe.ok_or_else(|| HotError::new("the build made no executable (pass `-p <package>` or `--bin <name>`)"))?;
         self.native.set_app_exe(&exe);
         self.native.reset(&self.run_dir);
+        let _ = std::fs::remove_dir_all(self.hot.join("native-tmp"));
         self.exe = exe;
         self.splits = crate::split::load_plans(&self.hot);
         self.snapshot();
@@ -692,6 +697,7 @@ impl Hot {
         self.layout_set.clear();
         self.layout_wide.clear();
         self.layout_names.clear();
+        self.pkg_rebuilt.clear();
         for m in &self.members {
             let mut files = Vec::new();
             collect(&m.dir.join("src"), &mut files);
@@ -712,7 +718,7 @@ impl Hot {
         let mut packages = BTreeSet::new();
         let mut generic_changed = Vec::new();
         let mut names: Vec<String> = Vec::new();
-        let mut changed_names: BTreeSet<String> = BTreeSet::new();
+        let mut changed_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for f in files {
             let m = self.member_of(f)?;
             let new = mirrored(&m.name, &m.dir.join("src"), f).ok()?;
@@ -742,8 +748,8 @@ impl Hot {
                     })
                     .collect::<Vec<_>>()
             });
-            if let Some(names) = &moved {
-                changed_names.extend(names.iter().cloned());
+            if let Some(names) = &moved && !names.is_empty() {
+                changed_names.entry(m.name.clone()).or_default().extend(names.iter().cloned());
             }
             if a.is_empty() || moved.is_none() {
                 if std::env::var_os("YAWN_PROFILE").is_some() {
@@ -776,7 +782,9 @@ impl Hot {
         }
         self.generic_changed.extend(generic_changed);
         self.generic_names.extend(names);
-        self.changed_names.extend(changed_names);
+        for (pkg, pkg_names) in changed_names {
+            self.changed_names.entry(pkg).or_default().extend(pkg_names);
+        }
         Some(packages)
     }
 
@@ -824,15 +832,165 @@ impl Hot {
         out
     }
 
+    fn print_errors(&self, errors: &[String]) {
+        for line in errors {
+            if let Some(rendered) = line.strip_prefix('\0') {
+                eprint!("{}", self.real_path(rendered));
+            } else {
+                say(format!("error: {}", self.real_path(line)));
+            }
+        }
+    }
+
     fn swap(&mut self, packages: &BTreeSet<String>, files: &BTreeSet<PathBuf>) -> Result<(), Swap> {
         // the instances of a generic function are compiled into the crates that use it: those are
         // built again against the new one, in the order of their dependencies
         let mut all: BTreeSet<String> = packages.clone();
-        let changed = std::mem::take(&mut self.generic_changed);
+        let mut changed = std::mem::take(&mut self.generic_changed);
+        let mut changed_by_pkg = std::mem::take(&mut self.changed_names);
+        let asset_owners = std::mem::take(&mut self.asset_owners);
+        let changed_assets = std::mem::take(&mut self.changed_assets);
+        if !changed_assets.is_empty() {
+            let mut checked_pkgs: BTreeSet<String> = BTreeSet::new();
+            for owner in &asset_owners {
+                if let Some(m) = self.member_of(owner)
+                    && checked_pkgs.insert(m.name.clone())
+                {
+                    check_build_script(&self.hot, m, &changed_assets)?;
+                }
+            }
+        }
+        for owner in &asset_owners {
+            if let Some(m) = self.member_of(owner)
+                && let Some(text) = self.state.get(owner)
+            {
+                let consts = const_names_in(text);
+                if !consts.is_empty() {
+                    changed_by_pkg.entry(m.name.clone()).or_default().extend(consts);
+                }
+            }
+        }
+        let mut dep_const_users: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut const_producers: BTreeSet<String> = BTreeSet::new();
+
+        for (p, pkg_names) in &changed_by_pkg {
+            let const_macro: BTreeSet<String> = pkg_names
+                .iter()
+                .filter(|n| !n.starts_with('@') && !n.starts_with('+'))
+                .cloned()
+                .collect();
+            if const_macro.is_empty() {
+                continue;
+            }
+            let Some(m) = self.members.iter().find(|m| m.name == *p) else { continue };
+            let src_dir = m.dir.join("src");
+            let mut edited_texts: Vec<String> = Vec::new();
+            let mut pkg_texts: Vec<(PathBuf, String)> = Vec::new();
+            for (f, old_text) in &self.state {
+                if !f.starts_with(&src_dir) {
+                    continue;
+                }
+                if files.contains(f) {
+                    edited_texts.push(old_text.clone());
+                    if let Ok(new_text) = mirrored(p, &src_dir, f) {
+                        edited_texts.push(new_text.clone());
+                        pkg_texts.push((f.clone(), new_text));
+                    } else {
+                        pkg_texts.push((f.clone(), old_text.clone()));
+                    }
+                } else {
+                    pkg_texts.push((f.clone(), old_text.clone()));
+                }
+            }
+            for (f, text) in &pkg_texts {
+                let hit: BTreeSet<String> = const_macro
+                    .iter()
+                    .filter(|n| mentions_word(text, n))
+                    .cloned()
+                    .collect();
+                if hit.is_empty() {
+                    continue;
+                }
+                if !self.splits.contains_key(p) {
+                    check_outside(text, f, &hit)?;
+                }
+                let gens = huss_transform::gens(text);
+                if !gens.is_empty() {
+                    let gnames: Vec<String> = gens
+                        .keys()
+                        .filter_map(|k| k.split_once('.').map(|(_, n)| n.to_string()))
+                        .collect();
+                    if !local_generics(text, &gnames) {
+                        changed.insert(p.clone());
+                        self.generic_names.extend(gnames);
+                    }
+                }
+            }
+            let edited_refs: Vec<&str> = edited_texts.iter().map(String::as_str).collect();
+            let all_refs: Vec<&str> = pkg_texts.iter().map(|(_, t)| t.as_str()).collect();
+            let exported: BTreeSet<String> = const_macro
+                .iter()
+                .filter(|n| {
+                    if let Some(bare) = n.strip_suffix('!') {
+                        is_exported_macro(&all_refs, &edited_refs, bare)
+                    } else {
+                        edited_refs.iter().any(|t| is_public_const(t, n))
+                    }
+                })
+                .cloned()
+                .collect();
+            if exported.is_empty() {
+                continue;
+            }
+            let dependents = self.dependents(&BTreeSet::from([p.clone()]));
+            for q in dependents {
+                if q == *p {
+                    continue;
+                }
+                let Some(qm) = self.members.iter().find(|m| m.name == q) else { continue };
+                let q_src = qm.dir.join("src");
+                for (f, text) in &self.state {
+                    if !f.starts_with(&q_src) {
+                        continue;
+                    }
+                    let hit: BTreeSet<String> = exported
+                        .iter()
+                        .filter(|n| mentions_word(text, n))
+                        .cloned()
+                        .collect();
+                    if hit.is_empty() {
+                        continue;
+                    }
+                    check_outside(text, f, &hit)?;
+                    dep_const_users.entry(q.clone()).or_default().extend(hit);
+                    const_producers.insert(p.clone());
+                }
+            }
+        }
+
         if !changed.is_empty() {
             all.extend(self.dependents(&changed));
         }
-        let changed: BTreeSet<String> = changed.into_iter().collect();
+        all.extend(dep_const_users.keys().cloned());
+        if !const_producers.is_empty() {
+            let below_producers = self.dependents(&const_producers);
+            let snapshot: Vec<String> = all.iter().cloned().collect();
+            for q in snapshot {
+                for d in self.dependencies(&q) {
+                    if below_producers.contains(&d) {
+                        all.insert(d);
+                    }
+                }
+            }
+        }
+        let need_facade: BTreeSet<String> = all
+            .iter()
+            .filter(|p| {
+                self.splits.contains_key(*p)
+                    && all.iter().any(|other| other != *p && self.dependencies(other).contains(*p))
+            })
+            .cloned()
+            .collect();
         let mut order: Vec<String> = Vec::new();
         while order.len() < all.len() {
             let before = order.len();
@@ -846,16 +1004,28 @@ impl Hot {
             }
         }
         let names = std::mem::take(&mut self.generic_names);
-        let mut rebuilt: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut rebuilt: BTreeMap<String, PathBuf> = self.pkg_rebuilt.clone();
         for p in &order {
             let edited = packages.contains(p);
+            let mut pkg_changed = changed_by_pkg.remove(p).unwrap_or_default();
+            let for_const = dep_const_users.contains_key(p);
+            if let Some(dep_names) = dep_const_users.get(p) {
+                pkg_changed.extend(dep_names.iter().cloned());
+            }
+            let has_rebuilt_dep = self.dependencies(p).iter().any(|d| rebuilt.contains_key(d));
             if self.splits.contains_key(p) {
                 let t = Instant::now();
-                let all_groups = changed.contains(p) || !edited;
-                self.swap_split(p, files, all_groups, &mut rebuilt)?;
+                let all_groups = changed.contains(p) || (!edited && !for_const);
+                self.swap_split(p, files, all_groups, pkg_changed, need_facade.contains(p), has_rebuilt_dep, &asset_owners, &mut rebuilt)?;
                 say(format!(
                     "{p} {} in {:.2}s",
-                    if edited { "swapped" } else { "rebuilt for a generic function that changed" },
+                    if edited {
+                        "swapped"
+                    } else if for_const {
+                        "rebuilt for a constant or macro that changed"
+                    } else {
+                        "rebuilt for a generic function that changed"
+                    },
                     t.elapsed().as_secs_f32()
                 ));
                 continue;
@@ -876,6 +1046,13 @@ impl Hot {
             };
             let deps = self.dependencies(p);
             for (dep, path) in &rebuilt {
+                if let Some(dir) = path.parent() {
+                    let l = format!("dependency={}", dir.display());
+                    if !rec.argv.windows(2).any(|w| w[0] == "-L" && w[1] == l) {
+                        rec.argv.push("-L".into());
+                        rec.argv.push(l);
+                    }
+                }
                 if !deps.contains(dep) {
                     continue;
                 }
@@ -928,20 +1105,20 @@ impl Hot {
             // program has (the identity of a crate says whether it is an executable); only its objects are kept
             let program = rec.argv.windows(2).any(|w| w[0] == "--crate-type" && w[1] == "bin");
             let mut errors = Vec::new();
+            if asset_owners.iter().any(|f| f.starts_with(&src_dir)) {
+                let _ = std::fs::remove_dir_all(self.hot.join("native-incr").join(p));
+            }
             let rlib = crate::native::rustc_emit(&self.hot, "native-tmp", p, &rec, &self.kill, &mut |parsed| {
                 match parsed {
                     Parsed::Diagnostic(d) if d.level == Level::Error => {
-                        let at = d.location.as_ref().map(|l| format!("  {}:{}", l.file, l.line)).unwrap_or_default();
-                        errors.push(format!("{}{at}", d.message));
+                        errors.push(format_diag(d));
                     }
                     Parsed::Other(line) => errors.push(line.clone()),
                     _ => {}
                 }
             }, if program { "--emit=obj" } else { "--emit=link,metadata" })
             .map_err(|e| {
-                for line in &errors {
-                    say(format!("error: {}", self.real_path(line)));
-                }
+                self.print_errors(&errors);
                 match e {
                     SideError::Failed => Swap::Broken,
                     other => Swap::Restart(format!("{other:?}")),
@@ -957,13 +1134,20 @@ impl Hot {
             self.state.extend(fresh);
             say(format!(
                 "{p} {} in {:.2}s",
-                if edited { "swapped" } else { "rebuilt for a generic function that changed" },
+                if edited {
+                    "swapped"
+                } else if for_const {
+                    "rebuilt for a constant or macro that changed"
+                } else {
+                    "rebuilt for a generic function that changed"
+                },
                 t.elapsed().as_secs_f32()
             ));
         }
         if !names.is_empty() {
             self.covered(&names)?;
         }
+        self.pkg_rebuilt.extend(rebuilt);
         Ok(())
     }
 
@@ -974,6 +1158,10 @@ impl Hot {
         p: &str,
         files: &BTreeSet<PathBuf>,
         all_groups: bool,
+        mut changed_names: BTreeSet<String>,
+        need_facade: bool,
+        has_rebuilt_dep: bool,
+        asset_owners: &BTreeSet<PathBuf>,
         rebuilt: &mut BTreeMap<String, PathBuf>,
     ) -> Result<(), Swap> {
         let restart = |m: &str| Swap::Restart(m.to_string());
@@ -990,11 +1178,15 @@ impl Hot {
         let mut edited_copies: BTreeSet<PathBuf> = BTreeSet::new();
         let mut fresh = Vec::new();
         let t_all = Instant::now();
+        let mut asset_copies: BTreeSet<PathBuf> = BTreeSet::new();
         for f in files.iter().filter(|f| f.starts_with(&src_dir)) {
             let Ok(rel) = f.strip_prefix(&src_dir) else { continue };
             let plain = mirrored(p, &src_dir, f).map_err(|e| Swap::Restart(e.to_string()))?;
             write_if_changed(&copy.join(rel), plain.as_bytes()).map_err(|e| Swap::Restart(e.to_string()))?;
             edited_copies.insert(copy.join(rel));
+            if asset_owners.contains(f) {
+                asset_copies.insert(copy.join(rel));
+            }
             fresh.push((f.clone(), plain));
         }
         let prof = std::env::var_os("YAWN_PROFILE").is_some();
@@ -1004,7 +1196,6 @@ impl Hot {
         if prof {
             eprintln!("SIDE-PROF {p} regenerate {:?}", t.elapsed());
         }
-        let mut changed_names = std::mem::take(&mut self.changed_names);
         let mut layout_seeds: BTreeSet<String> =
             changed_names.iter().filter_map(|n| n.strip_prefix('@').map(str::to_string)).collect();
         let appended: Vec<String> = changed_names.iter().filter_map(|n| n.strip_prefix('+').map(str::to_string)).collect();
@@ -1167,9 +1358,6 @@ impl Hot {
         let mut users: BTreeSet<String> = BTreeSet::new();
         let mut definers: BTreeSet<String> = BTreeSet::new();
         if !changed_names.is_empty() {
-            if !self.dependents(&BTreeSet::from([p.to_string()])).is_empty() {
-                return Err(restart("a constant or macro changed and other packages use the package"));
-            }
             for c in now.iter().filter(|c| !c.facade) {
                 for f in &c.files {
                     let Ok(text) = std::fs::read_to_string(f) else { continue };
@@ -1177,16 +1365,7 @@ impl Hot {
                         continue;
                     }
                     users.insert(c.name.clone());
-                    let marks = huss_transform::outside(&text);
-                    for n in &changed_names {
-                        let at = marks.get(n.trim_end_matches('!')).copied().unwrap_or(0);
-                        let own = usize::from(
-                            text.contains(&format!("const {n}")) || text.contains(&format!("static {n}")) || text.contains(&format!("enum {n}")) || text.contains(&format!("macro_rules! {}", n.trim_end_matches('!'))),
-                        );
-                        if at > own {
-                            return Err(restart(&format!("a constant or macro changed and code that is not swapped names it: {n} in {} ({at} outside, {own} own)", f.display())));
-                        }
-                    }
+                    check_outside(&text, f, &changed_names)?;
                     if changed_names.iter().any(|n| text.contains(&format!("const {n}")) || text.contains(&format!("macro_rules! {}", n.trim_end_matches('!')))) || edited_copies.contains(f) {
                         definers.insert(c.name.clone());
                     }
@@ -1225,7 +1404,10 @@ impl Hot {
                 users.extend(between);
             }
             let facade_text = now.iter().filter(|c| c.facade).flat_map(|c| c.files.iter()).any(|f| {
-                std::fs::read_to_string(f).is_ok_and(|t| changed_names.iter().any(|n| mentions_word(&t, n)))
+                std::fs::read_to_string(f).is_ok_and(|t| {
+                    let body = without_use_lines(&t);
+                    changed_names.iter().any(|n| mentions_word(&body, n))
+                })
             });
             if facade_text {
                 return Err(restart("a constant or macro changed and the crate that names the others uses it"));
@@ -1236,7 +1418,7 @@ impl Hot {
             None => true,
         };
         let structural = now.iter().any(|c| !c.facade && moved(c)) || parts.len() != now.len();
-        let wanted: Vec<&crate::split::Part> = now
+        let mut wanted_names: BTreeSet<String> = now
             .iter()
             .filter(|c| {
                 !c.facade
@@ -1246,6 +1428,83 @@ impl Hot {
                         || (!layout.is_empty() && layout.contains(&c.name) && layout_hit)
                         || c.files.iter().any(|f| edited_copies.contains(f)))
             })
+            .map(|c| c.name.clone())
+            .collect();
+        if has_rebuilt_dep && !all_groups {
+            // sub-crates of `p` that `wanted_names` depend on were compiled against the older
+            // workspace dependency; rebuild those ancestors too so rustc sees one version of it
+            let mut todo: Vec<String> = wanted_names.iter().cloned().collect();
+            while let Some(n) = todo.pop() {
+                if let Some(part) = now.iter().find(|q| q.name == n) {
+                    for d in &part.deps {
+                        if wanted_names.insert(d.clone()) {
+                            todo.push(d.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if need_facade {
+            // rebuilding the facade crate against the new sub-crates requires every sub-crate that
+            // transitively depends on them to be rebuilt too, so the facade sees a single SVH
+            let above: BTreeSet<String> = below(&wanted_names)
+                .into_iter()
+                .filter(|n| now.iter().any(|c| !c.facade && c.name == *n))
+                .collect();
+            wanted_names.extend(above);
+        }
+        {
+            // Any transitive sub-crate dependency that has no artifact on disk yet (e.g. a newly
+            // cut sub-crate) must be built before the sub-crate that imports it
+            let mut lane = self.lane.lock().unwrap_or_else(|e| e.into_inner());
+            let mut todo: Vec<String> = wanted_names.iter().cloned().collect();
+            while let Some(n) = todo.pop() {
+                if let Some(part) = now.iter().find(|q| q.name == n) {
+                    for d in &part.deps {
+                        if !wanted_names.contains(d)
+                            && !rebuilt.contains_key(d)
+                            && crate::split::product(&mut lane, d).is_none()
+                        {
+                            wanted_names.insert(d.clone());
+                            todo.push(d.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if !definers.is_empty() {
+            // Ensure every sub-crate between a `definer` and ANY crate in `wanted_names` is also
+            // rebuilt, so no crate in `wanted_names` can see a changed constant through an older copy
+            let mut over: BTreeSet<String> = definers.clone();
+            loop {
+                let before = over.len();
+                for c in now.iter().filter(|c| !c.facade) {
+                    if c.deps.iter().any(|d| over.contains(d)) {
+                        over.insert(c.name.clone());
+                    }
+                }
+                if over.len() == before {
+                    break;
+                }
+            }
+            let mut todo: Vec<String> = wanted_names.iter().cloned().collect();
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            while let Some(u) = todo.pop() {
+                if let Some(part) = now.iter().find(|q| q.name == u) {
+                    for d in &part.deps {
+                        if seen.insert(d.clone()) {
+                            if over.contains(d) {
+                                wanted_names.insert(d.clone());
+                            }
+                            todo.push(d.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let wanted: Vec<&crate::split::Part> = now
+            .iter()
+            .filter(|c| !c.facade && wanted_names.contains(&c.name))
             .collect();
         if prof && wanted.len() > 3 {
             for c in &wanted {
@@ -1275,6 +1534,7 @@ impl Hot {
             }
         }
         let mut together: Vec<(PathBuf, bool)> = Vec::new();
+        let ws_deps = self.dependencies(p);
         let (lane, hot, kill) = (&self.lane, &self.hot, &self.kill);
         let build = |c: &crate::split::Part, rebuilt: &BTreeMap<String, PathBuf>| -> Result<PathBuf, Fail> {
             let restart = |m: &str| Fail::Swap(Swap::Restart(m.to_string()));
@@ -1303,31 +1563,55 @@ impl Hot {
                     }
                     at += 1;
                 }
-                for dep in &closure {
-                    // a library rebuilt now cannot go next to another that was compiled against
-                    // the one it replaces: rustc sees two of the same crate
-                    let seen_by_other = c.deps.iter().filter(|o| *o != dep && !rebuilt.contains_key(*o)).any(|o| {
-                        let mut todo = vec![o.clone()];
-                        let mut done: BTreeSet<String> = BTreeSet::new();
-                        while let Some(n) = todo.pop() {
-                            if !done.insert(n.clone()) || rebuilt.contains_key(&n) {
-                                continue;
-                            }
-                            if let Some(part) = now.iter().find(|p| p.name == n) {
-                                if part.deps.contains(dep) {
-                                    return true;
-                                }
-                                todo.extend(part.deps.iter().cloned());
-                            }
+                // Compute the largest SVH-consistent subset of `closure ∩ rebuilt`:
+                // 1. If an un-rebuilt (old) crate `o` in `closure` depends on `dep`, we cannot use
+                //    `NEW dep` alongside `OLD o`.
+                // 2. If `NEW dep` was compiled against `NEW d` (`d ∈ rebuilt`), we cannot use
+                //    `NEW dep` if `d` fell back to `OLD d`.
+                let mut use_rebuilt: BTreeSet<String> = closure
+                    .iter()
+                    .filter(|d| rebuilt.contains_key(*d))
+                    .cloned()
+                    .collect();
+                loop {
+                    let before = use_rebuilt.len();
+                    let snapshot = use_rebuilt.clone();
+                    use_rebuilt.retain(|dep| {
+                        // Rule 1: no old crate in `closure` may depend on `dep`
+                        let needed_old = closure.iter().any(|o| {
+                            !snapshot.contains(o)
+                                && now
+                                    .iter()
+                                    .find(|part| part.name == *o)
+                                    .is_some_and(|part| part.deps.contains(dep))
+                        });
+                        if needed_old {
+                            return false;
                         }
-                        false
+                        // Rule 2: if `dep` depends on a rebuilt crate `d` that fell back to old,
+                        // `dep` must fall back to old too
+                        let dep_fell_back = now
+                            .iter()
+                            .find(|part| part.name == *dep)
+                            .is_some_and(|part| {
+                                part.deps
+                                    .iter()
+                                    .any(|d| rebuilt.contains_key(d) && !snapshot.contains(d))
+                            });
+                        !dep_fell_back
                     });
-                    if seen_by_other && definers.contains(dep) && c.name != *dep {
+                    if use_rebuilt.len() == before {
+                        break;
+                    }
+                }
+                for dep in &closure {
+                    if !use_rebuilt.contains(dep) && rebuilt.contains_key(dep) && definers.contains(dep) && c.name != *dep {
                         return Err(restart("a changed constant would reach a crate through an older copy"));
                     }
-                    let path = match rebuilt.get(dep) {
-                        Some(p) if !seen_by_other => Some(p.clone()),
-                        _ => crate::split::product(&mut lane, dep),
+                    let path = if use_rebuilt.contains(dep) {
+                        rebuilt.get(dep).cloned()
+                    } else {
+                        crate::split::product(&mut lane, dep)
                     };
                     if path.is_none() && std::env::var_os("YAWN_PROFILE").is_some() {
                         eprintln!("SIDE-PROF no product for {dep} (needed by {})", c.name);
@@ -1355,15 +1639,44 @@ impl Hot {
                         rec.argv.push(format!("{dep}={}", path.display()));
                     }
                 }
+                for (dep, path) in rebuilt {
+                    if let Some(dir) = path.parent() {
+                        let l = format!("dependency={}", dir.display());
+                        if !rec.argv.windows(2).any(|w| w[0] == "-L" && w[1] == l) {
+                            rec.argv.push("-L".into());
+                            rec.argv.push(l);
+                        }
+                    }
+                    if !ws_deps.contains(dep) {
+                        continue;
+                    }
+                    let name = dep.replace('-', "_");
+                    let mut found = false;
+                    for i in 0..rec.argv.len().saturating_sub(1) {
+                        if rec.argv[i] == "--extern"
+                            && let Some((n, _)) = rec.argv[i + 1].split_once('=')
+                            && n.trim_start_matches("noprelude:") == name
+                        {
+                            rec.argv[i + 1] = format!("{n}={}", path.display());
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        rec.argv.push("--extern".into());
+                        rec.argv.push(format!("{name}={}", path.display()));
+                    }
+                }
             }
             rec.argv.push("-C".into());
             rec.argv.push("link-dead-code=yes".into());
             let mut errors = Vec::new();
+            if c.files.iter().any(|f| asset_copies.contains(f)) {
+                let _ = std::fs::remove_dir_all(hot.join("native-incr").join(&c.name));
+            }
             let rlib = crate::native::rustc_emit(hot, "native-tmp", &c.name, &rec, kill, &mut |parsed| {
                 match parsed {
                     Parsed::Diagnostic(d) if d.level == Level::Error => {
-                        let at = d.location.as_ref().map(|l| format!("  {}:{}", l.file, l.line)).unwrap_or_default();
-                        errors.push(format!("{}{at}", d.message));
+                        errors.push(format_diag(d));
                     }
                     Parsed::Other(line) => errors.push(line.clone()),
                     _ => {}
@@ -1396,9 +1709,7 @@ impl Hot {
                 let rlib = result.map_err(|e| match e {
                     Fail::Swap(s) => s,
                     Fail::Side(e, errors) => {
-                        for line in &errors {
-                            say(format!("error: {}", self.real_path(line)));
-                        }
+                        self.print_errors(&errors);
                         match e {
                             SideError::Failed if structural => Swap::Restart("the crates of the package are cut differently now".into()),
                             SideError::Failed => Swap::Broken,
@@ -1421,6 +1732,57 @@ impl Hot {
             self.native
                 .link_parts(&format!("layout-{p}"), &together, &self.run_dir)
                 .map_err(|e| Swap::Restart(format!("{e:?}")))?;
+        }
+        if need_facade {
+            let krate = p.replace('-', "_");
+            let recorded = {
+                let mut lane = self.lane.lock().unwrap_or_else(|e| e.into_inner());
+                lane.recorded(&krate).or_else(|| lane.recorded_bin(&krate))
+            };
+            let mut rec = recorded.ok_or_else(|| restart("no recorded compile command for the facade crate"))?;
+            for (dep, path) in rebuilt.iter() {
+                if let Some(dir) = path.parent() {
+                    let l = format!("dependency={}", dir.display());
+                    if !rec.argv.windows(2).any(|w| w[0] == "-L" && w[1] == l) {
+                        rec.argv.push("-L".into());
+                        rec.argv.push(l);
+                    }
+                }
+                let name = dep.replace('-', "_");
+                for i in 0..rec.argv.len().saturating_sub(1) {
+                    if rec.argv[i] == "--extern"
+                        && let Some((n, _)) = rec.argv[i + 1].split_once('=')
+                        && n.trim_start_matches("noprelude:") == name
+                    {
+                        rec.argv[i + 1] = format!("{n}={}", path.display());
+                    }
+                }
+            }
+            let mut errors = Vec::new();
+            let rlib = crate::native::rustc_emit(
+                &self.hot,
+                "native-tmp",
+                &format!("facade-{p}"),
+                &rec,
+                &self.kill,
+                &mut |parsed| match parsed {
+                    Parsed::Diagnostic(d) if d.level == Level::Error => {
+                        errors.push(format_diag(d));
+                    }
+                    Parsed::Other(line) => errors.push(line.clone()),
+                    _ => {}
+                },
+                "--emit=link,metadata",
+            )
+            .map_err(|e| {
+                self.print_errors(&errors);
+                match e {
+                    SideError::Failed => Swap::Broken,
+                    other => Swap::Restart(format!("{other:?}")),
+                }
+            })?;
+            let meta = rlib.with_extension("rmeta");
+            rebuilt.insert(p.to_string(), if meta.is_file() { meta } else { rlib });
         }
         if layout.is_empty() {
             self.layout_set.remove(p);
@@ -1567,13 +1929,19 @@ pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
     let _ = std::fs::remove_file(hot.join("not-hot.log"));
     // SAFETY: nothing else runs yet
     unsafe { std::env::set_var(DIR_ENV, &hot) };
-    let runtime = build_runtime(&hot)?;
+    let (runtime, runtime_rebuilt) = build_runtime(&hot)?;
     let lane = Lane::new(&ws, &[], hot.join("replay.log"))
         .ok_or_else(|| HotError::new("rustc is already wrapped (RUSTC_WORKSPACE_WRAPPER or YAWN_NO_REPLAY is set)"))?;
-    // a log that was started over has nothing for the crates cargo thinks are fresh: they are built
-    // again once, so that what compiled them is known
-    if std::fs::metadata(hot.join("replay.log")).map(|m| m.len() == 0).unwrap_or(true) {
-        let names: Vec<String> = members.iter().map(|m| m.name.replace('-', "_")).collect();
+    // a log that was started over (or a rebuilt huss_runtime with a new SVH) has stale
+    // fingerprints for workspace crates: rebuild them once against the current runtime
+    if runtime_rebuilt || std::fs::metadata(hot.join("replay.log")).map(|m| m.len() == 0).unwrap_or(true) {
+        let mut names: BTreeSet<String> = members.iter().map(|m| m.name.replace('-', "_")).collect();
+        if let Ok(rd) = std::fs::read_dir(hot.join("mirror")) {
+            for e in rd.flatten() {
+                names.insert(e.file_name().to_string_lossy().replace('-', "_"));
+            }
+        }
+        let names: Vec<String> = names.into_iter().collect();
         forget_fingerprints(&hot.join("target"), &names);
     }
     // what a copy leaves out is found again when its crate is compiled; a crate that cargo finds
@@ -1605,12 +1973,15 @@ pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
         state: BTreeMap::new(),
         generic_changed: BTreeSet::new(),
         generic_names: BTreeSet::new(),
-        changed_names: BTreeSet::new(),
+        changed_names: BTreeMap::new(),
         layout_set: BTreeMap::new(),
         manifests: BTreeMap::new(),
         layout_wide: BTreeMap::new(),
         layout_names: BTreeMap::new(),
         splits: BTreeMap::new(),
+        pkg_rebuilt: BTreeMap::new(),
+        asset_owners: BTreeSet::new(),
+        changed_assets: BTreeSet::new(),
     };
     let _ = std::fs::remove_dir_all(h.hot.join("split-off"));
     h.build()?;
@@ -1644,6 +2015,30 @@ pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
         use notify::Watcher;
         let _ = watcher.watch(&m.dir, notify::RecursiveMode::Recursive);
     }
+    let watch_rules = load_watch_rules(&ws);
+    let embedded_assets = scan_embedded_assets(&h.state);
+    {
+        use notify::Watcher;
+        let mut extra_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for r in &watch_rules {
+            let dir = if r.path.is_dir() { r.path.clone() } else { r.path.parent().map(Path::to_path_buf).unwrap_or_else(|| r.path.clone()) };
+            if dir.exists() && !h.members.iter().any(|m| dir.starts_with(&m.dir)) {
+                extra_dirs.insert(dir);
+            }
+        }
+        for asset in embedded_assets.keys() {
+            if let Some(dir) = asset.parent()
+                && dir.exists()
+                && !h.members.iter().any(|m| dir.starts_with(&m.dir))
+                && !extra_dirs.iter().any(|d| dir.starts_with(d))
+            {
+                extra_dirs.insert(dir.to_path_buf());
+            }
+        }
+        for dir in extra_dirs {
+            let _ = watcher.watch(&dir, notify::RecursiveMode::Recursive);
+        }
+    }
     loop {
         let first = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(p) => Some(p),
@@ -1665,7 +2060,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
         while let Ok(p) = rx.recv_timeout(Duration::from_millis(150)) {
             batch.insert(p);
         }
-        let sources: BTreeSet<PathBuf> = batch
+        let mut sources: BTreeSet<PathBuf> = batch
             .iter()
             .filter(|p| {
                 !p.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | ".git" | ".yawn")))
@@ -1675,6 +2070,49 @@ pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
             })
             .cloned()
             .collect();
+        let mut asset_restart = false;
+        h.asset_owners.clear();
+        h.changed_assets.clear();
+        for p in &batch {
+            if p.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | ".git" | ".yawn")))
+                || !p.is_file()
+                || p.extension().is_some_and(|x| x == "rs")
+            {
+                continue;
+            }
+            let norm = clean_path(p);
+            for rule in &watch_rules {
+                let under = norm == rule.path || norm.starts_with(&rule.path);
+                let ext_ok = rule.ext.is_empty()
+                    || norm
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| rule.ext.iter().any(|x| x == e));
+                if under && ext_ok {
+                    if rule.restart {
+                        asset_restart = true;
+                    } else if rule.owner.is_file() && h.member_of(&rule.owner).is_some() {
+                        sources.insert(rule.owner.clone());
+                        h.asset_owners.insert(rule.owner.clone());
+                        h.changed_assets.insert(norm.clone());
+                    }
+                }
+            }
+            if let Some(owners) = embedded_assets.get(&norm) {
+                for owner in owners {
+                    if owner.is_file() && h.member_of(owner).is_some() {
+                        sources.insert(owner.clone());
+                        h.asset_owners.insert(owner.clone());
+                        h.changed_assets.insert(norm.clone());
+                    }
+                }
+            }
+        }
+        if asset_restart {
+            say("a watched asset changed");
+            restart(&mut h, &mut running)?;
+            continue;
+        }
         let manifests = batch.iter().any(|p| {
             p.file_name().is_some_and(|n| n == "Cargo.toml" || n == "build.rs" || n == "Cargo.lock")
                 && !p.components().any(|c| c.as_os_str() == "target")
@@ -1831,4 +2269,445 @@ fn mentions_word(text: &str, word: &str) -> bool {
     false
 }
 
+/// Whether `text` defines `pub const <name>` (not `pub(crate)` / `pub(super)` / `pub(in ..)`)
+fn is_public_const(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0;
+    while let Some(i) = text[from..].find("pub") {
+        let at = from + i;
+        let before = at == 0 || !ident(bytes[at - 1]);
+        let after_pub = at + 3;
+        if before && bytes.get(after_pub).is_some_and(|b| b.is_ascii_whitespace()) {
+            let mut j = after_pub;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if text[j..].starts_with("const") && bytes.get(j + 5).is_some_and(|b| b.is_ascii_whitespace()) {
+                let mut k = j + 5;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if text[k..].starts_with(name) {
+                    let end = k + name.len();
+                    if end >= bytes.len() || !ident(bytes[end]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        from = after_pub;
+    }
+    false
+}
+
+/// Whether a `macro_rules!` of `bare` can be reached from outside its package (`#[macro_export]`
+/// or a `pub use` mentioning it)
+fn is_exported_macro(pkg_texts: &[&str], edited_texts: &[&str], bare: &str) -> bool {
+    if edited_texts.iter().any(|t| t.contains("macro_export")) {
+        return true;
+    }
+    pkg_texts.iter().any(|t| {
+        t.lines().any(|l| {
+            let trimmed = l.trim_start();
+            trimmed.starts_with("pub use ") && mentions_word(trimmed, bare)
+        })
+    })
+}
+
+/// Rejects a constant or macro change if code outside swapped function bodies names it
+fn check_outside(text: &str, file: &Path, names: &BTreeSet<String>) -> Result<(), Swap> {
+    let marks = huss_transform::outside(text);
+    for n in names {
+        let at = marks.get(n.trim_end_matches('!')).copied().unwrap_or(0);
+        let own = usize::from(
+            text.contains(&format!("const {n}"))
+                || text.contains(&format!("static {n}"))
+                || text.contains(&format!("enum {n}"))
+                || text.contains(&format!("macro_rules! {}", n.trim_end_matches('!'))),
+        );
+        if at > own {
+            return Err(Swap::Restart(format!(
+                "a constant or macro changed and code that is not swapped names it: {n} in {} ({at} outside, {own} own)",
+                file.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `text` without its `use` / `pub use` declarations (which only re-export names without evaluating them)
+fn without_use_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut inside = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if !inside && (t.starts_with("use ") || t.starts_with("pub use ") || t.starts_with("pub(crate) use ")) {
+            inside = true;
+        }
+        if inside {
+            if line.trim_end().ends_with(';') {
+                inside = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Rule from `<workspace>/huss.toml` (`[[watch]]`) mapping non-`.rs` assets to an owner `.rs` file
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WatchRule {
+    path: PathBuf,
+    ext: Vec<String>,
+    owner: PathBuf,
+    restart: bool,
+}
+
+fn clean_path(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn parse_toml_string(val: &str) -> Option<String> {
+    let s = val.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(inner.to_string());
+    }
+    if let Some(inner) = s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.to_string());
+    }
+    None
+}
+
+fn parse_toml_string_array(val: &str) -> Vec<String> {
+    let s = val.trim();
+    let Some(inner) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return parse_toml_string(s).into_iter().collect();
+    };
+    inner
+        .split(',')
+        .filter_map(|item| parse_toml_string(item).map(|x| x.trim_start_matches('.').to_string()))
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+fn parse_watch_rules(ws: &Path, text: &str) -> Vec<WatchRule> {
+    let mut rules = Vec::new();
+    let mut in_watch = false;
+    let mut path: Option<String> = None;
+    let mut ext: Vec<String> = Vec::new();
+    let mut owner: Option<String> = None;
+    let mut restart = false;
+
+    let flush = |rules: &mut Vec<WatchRule>,
+                 path: &mut Option<String>,
+                 ext: &mut Vec<String>,
+                 owner: &mut Option<String>,
+                 restart: &mut bool| {
+        if let Some(p) = path.take() {
+            let o = owner.take();
+            if *restart || o.is_some() {
+                rules.push(WatchRule {
+                    path: clean_path(&ws.join(p)),
+                    ext: std::mem::take(ext),
+                    owner: o.map(|x| clean_path(&ws.join(x))).unwrap_or_default(),
+                    restart: *restart,
+                });
+            }
+        }
+        ext.clear();
+        *owner = None;
+        *restart = false;
+    };
+
+    for raw in text.lines() {
+        let line = match raw.find('#') {
+            Some(i) if !raw[..i].contains('"') => raw[..i].trim(),
+            _ => raw.trim(),
+        };
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[watch]]" {
+            if in_watch {
+                flush(&mut rules, &mut path, &mut ext, &mut owner, &mut restart);
+            }
+            in_watch = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            if in_watch {
+                flush(&mut rules, &mut path, &mut ext, &mut owner, &mut restart);
+                in_watch = false;
+            }
+            continue;
+        }
+        if !in_watch {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "path" => path = parse_toml_string(v),
+            "owner" => owner = parse_toml_string(v),
+            "ext" => ext = parse_toml_string_array(v),
+            "restart" => restart = v == "true",
+            _ => {}
+        }
+    }
+    if in_watch {
+        flush(&mut rules, &mut path, &mut ext, &mut owner, &mut restart);
+    }
+    rules
+}
+
+fn load_watch_rules(ws: &Path) -> Vec<WatchRule> {
+    let Ok(text) = std::fs::read_to_string(ws.join("huss.toml")) else {
+        return Vec::new();
+    };
+    parse_watch_rules(ws, &text)
+}
+
+/// Scans workspace `.rs` sources for `include_str!("...")` and `include_bytes!("...")` so changes
+/// to embedded files automatically mark their owner `.rs` file dirty without manual configuration
+fn scan_embedded_assets(state: &BTreeMap<PathBuf, String>) -> BTreeMap<PathBuf, BTreeSet<PathBuf>> {
+    let mut map: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+    for (rs_file, text) in state {
+        let Some(base) = rs_file.parent() else { continue };
+        for needle in ["include_str!", "include_bytes!"] {
+            let mut from = 0;
+            while let Some(i) = text[from..].find(needle) {
+                let after = from + i + needle.len();
+                let rest = text[after..].trim_start();
+                if let Some(after_paren) = rest.strip_prefix('(') {
+                    let inside = after_paren.trim_start();
+                    if let Some(after_quote) = inside.strip_prefix('"')
+                        && let Some(end_quote) = after_quote.find('"')
+                    {
+                        let rel = &after_quote[..end_quote];
+                        if !rel.is_empty() && !rel.contains('\n') {
+                            let resolved = clean_path(&base.join(rel));
+                            map.entry(resolved).or_default().insert(rs_file.clone());
+                        }
+                    }
+                }
+                from = after;
+            }
+        }
+    }
+    map
+}
+
+/// Top-level `const` names in `text` whose initializer embeds a file via `include_str!` or
+/// `include_bytes!` (so changing that asset rebuilds crates that inline the `const`, without
+/// falsely triggering on unrelated constants like `pub const ALL: [...]`)
+fn const_names_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_has_include = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if cur_name.is_none() {
+            let rest = t
+                .strip_prefix("pub const ")
+                .or_else(|| t.strip_prefix("pub(crate) const "))
+                .or_else(|| t.strip_prefix("pub(super) const "))
+                .or_else(|| t.strip_prefix("const "));
+            if let Some(rest) = rest {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() && name != "_" {
+                    cur_name = Some(name);
+                    cur_has_include = false;
+                }
+            }
+        }
+        if cur_name.is_some() {
+            if t.contains("include_str!") || t.contains("include_bytes!") {
+                cur_has_include = true;
+            }
+            if t.trim_end().ends_with(';') {
+                if let Some(name) = cur_name.take()
+                    && cur_has_include
+                {
+                    out.push(name);
+                }
+                cur_has_include = false;
+            }
+        }
+    }
+    out
+}
+
+/// If `member` has a compiled `build.rs` whose `cargo:rerun-if-changed=` covers any file in
+/// `changed_assets`, re-runs it before swapping so validation errors (e.g. duplicate FTL IDs)
+/// block the swap instead of slipping through silently.
+fn check_build_script(
+    hot: &Path,
+    member: &Member,
+    changed_assets: &BTreeSet<PathBuf>,
+) -> Result<(), Swap> {
+    let build_root = hot.join("target").join("debug").join("build");
+    let mut bin: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut out_run: Option<(std::time::SystemTime, PathBuf, PathBuf)> = None;
+
+    // New Cargo build-dir layout: build/<pkg>/<hash>/out/build_script_build and run/stdout
+    for dir_name in [member.name.clone(), member.name.replace('-', "_")] {
+        let pkg_dir = build_root.join(&dir_name);
+        if let Ok(rd) = std::fs::read_dir(&pkg_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let b = p.join("out").join("build_script_build");
+                if b.is_file()
+                    && let Ok(m) = std::fs::metadata(&b).and_then(|m| m.modified())
+                    && bin.as_ref().is_none_or(|(t, _)| m > *t)
+                {
+                    bin = Some((m, b));
+                }
+                let s = p.join("run").join("stdout");
+                if s.is_file()
+                    && let Ok(m) = std::fs::metadata(&s).and_then(|m| m.modified())
+                    && out_run.as_ref().is_none_or(|(t, _, _)| m > *t)
+                {
+                    out_run = Some((m, s, p.join("out")));
+                }
+            }
+        }
+    }
+    // Classic Cargo layout: build/<pkg>-<hash>/build-script-build and output
+    if let Ok(rd) = std::fs::read_dir(&build_root) {
+        let prefix = format!("{}-", member.name);
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let p = e.path();
+            let b = p.join("build-script-build");
+            if b.is_file()
+                && let Ok(m) = std::fs::metadata(&b).and_then(|m| m.modified())
+                && bin.as_ref().is_none_or(|(t, _)| m > *t)
+            {
+                bin = Some((m, b));
+            }
+            let s = p.join("output");
+            if s.is_file()
+                && let Ok(m) = std::fs::metadata(&s).and_then(|m| m.modified())
+                && out_run.as_ref().is_none_or(|(t, _, _)| m > *t)
+            {
+                out_run = Some((m, s, p.join("out")));
+            }
+        }
+    }
+
+    let (Some((_, script_bin)), Some((_, stdout_file, out_dir))) = (bin, out_run) else {
+        return Ok(());
+    };
+    let Ok(stdout_text) = std::fs::read_to_string(&stdout_file) else {
+        return Ok(());
+    };
+    let watched_by_script = stdout_text.lines().any(|line| {
+        let rel = line
+            .strip_prefix("cargo:rerun-if-changed=")
+            .or_else(|| line.strip_prefix("cargo::rerun-if-changed="));
+        let Some(rel) = rel else { return false };
+        let target = clean_path(&member.dir.join(rel.trim()));
+        changed_assets
+            .iter()
+            .any(|a| *a == target || a.starts_with(&target))
+    });
+    if !watched_by_script {
+        return Ok(());
+    }
+    let output = Command::new(&script_bin)
+        .current_dir(&member.dir)
+        .env("CARGO_MANIFEST_DIR", &member.dir)
+        .env("OUT_DIR", &out_dir)
+        .env("PROFILE", "debug")
+        .env("OPT_LEVEL", "0")
+        .output();
+    match output {
+        Ok(out) if !out.status.success() => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.trim().is_empty() {
+                eprint!("{err}");
+            } else {
+                say(format!("build.rs for {} failed ({})", member.name, out.status));
+            }
+            Err(Swap::Broken)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn format_diag(d: &crate::cargo::Diagnostic) -> String {
+    if let Some(rendered) = d.rendered.as_deref()
+        && !rendered.is_empty()
+    {
+        return format!("\0{rendered}");
+    }
+    let at = d
+        .location
+        .as_ref()
+        .map(|l| format!("  {}:{}", l.file, l.line))
+        .unwrap_or_default();
+    format!("{}{at}", d.message)
+}
+
 use crate::classify::meaningful;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_const_distinguishes_visibility() {
+        assert!(!is_public_const("const AVATAR: f32 = 72.0;", "AVATAR"));
+        assert!(!is_public_const("pub(crate) const AVATAR: f32 = 72.0;", "AVATAR"));
+        assert!(!is_public_const("pub(super) const AVATAR: f32 = 72.0;", "AVATAR"));
+        assert!(!is_public_const("pub(in crate::foo) const AVATAR: f32 = 72.0;", "AVATAR"));
+        assert!(!is_public_const("pub const AVATAR_SIZE: f32 = 72.0;", "AVATAR"));
+        assert!(is_public_const("pub const AVATAR: f32 = 72.0;", "AVATAR"));
+        assert!(is_public_const("pub  const  AVATAR: f32 = 72.0;", "AVATAR"));
+    }
+
+    #[test]
+    fn exported_macro_detection() {
+        let priv_mac = "macro_rules! foo { () => { 1 }; }";
+        assert!(!is_exported_macro(&[priv_mac], &[priv_mac], "foo"));
+
+        let exp_mac = "#[macro_export]\nmacro_rules! foo { () => { 1 }; }";
+        assert!(is_exported_macro(&[exp_mac], &[exp_mac], "foo"));
+
+        let reexport = "pub use inner::foo;";
+        assert!(is_exported_macro(&[priv_mac, reexport], &[priv_mac], "foo"));
+    }
+
+    #[test]
+    fn without_use_lines_strips_reexports_only() {
+        let facade = "pub use sub::AVATAR;\npub fn f() -> u32 { 1 }\n";
+        let stripped = without_use_lines(facade);
+        assert!(!mentions_word(&stripped, "AVATAR"));
+        assert!(mentions_word(&stripped, "f"));
+
+        let facade_using = "pub use sub::AVATAR;\npub fn f() -> f32 { AVATAR }\n";
+        let stripped_using = without_use_lines(facade_using);
+        assert!(mentions_word(&stripped_using, "AVATAR"));
+    }
+}

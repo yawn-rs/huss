@@ -25,6 +25,46 @@ pub fn entry_raw(name: &str) -> Option<usize> {
     bodies().lock().unwrap_or_else(|e| e.into_inner()).get(name).copied()
 }
 
+type SwapHook = std::sync::Arc<dyn Fn(&[&str]) + Send + Sync>;
+
+fn swap_hooks() -> &'static Mutex<Vec<SwapHook>> {
+    static HOOKS: OnceLock<Mutex<Vec<SwapHook>>> = OnceLock::new();
+    HOOKS.get_or_init(Default::default)
+}
+
+/// Registers a callback invoked after each hot swap loads one or more new libraries.
+/// The slice contains the crate/sub-crate keys loaded in that swap.
+#[inline(never)]
+pub fn on_swap(f: impl Fn(&[&str]) + Send + Sync + 'static) {
+    swap_hooks().lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::new(f));
+}
+
+/// C-ABI hook registration so binaries without a direct `huss-runtime` dependency can still
+/// register a callback via `dlsym(RTLD_DEFAULT, "__huss_on_swap_register")`.
+/// The callback receives a newline-separated UTF-8 list of swapped crate keys.
+#[unsafe(no_mangle)]
+pub extern "C" fn __huss_on_swap_register(cb: extern "C" fn(*const u8, usize)) {
+    on_swap(move |crates| {
+        let joined = crates.join("\n");
+        cb(joined.as_ptr(), joined.len());
+    });
+}
+
+#[cfg(unix)]
+fn run_swap_hooks(keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let hooks: Vec<SwapHook> = swap_hooks().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for hook in hooks {
+        hook(&refs);
+    }
+    // Also invoke an optional `#[unsafe(no_mangle)] pub extern "C" fn __huss_on_swap(ptr, len)`
+    // exported by the host binary so apps don't need `huss-runtime` in Cargo.toml.
+    native::call_host_on_swap(&refs);
+}
+
 /// What a dev build compiles `thread_local!` to on the server: one value per thread, kept in a
 /// named static, so a library loaded later shares it with the app (a real thread local can't be)
 #[cfg(not(target_arch = "wasm32"))]
@@ -359,6 +399,31 @@ mod native {
         }
     }
 
+    fn crate_key(file: &str) -> String {
+        let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        let stem = base.strip_suffix(".so").unwrap_or(base);
+        match stem.rsplit_once('.') {
+            Some((k, ver)) if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) => {
+                k.to_string()
+            }
+            _ => stem.to_string(),
+        }
+    }
+
+    pub fn call_host_on_swap(keys: &[&str]) {
+        #[cfg(target_os = "macos")]
+        const RTLD_DEFAULT: *mut std::ffi::c_void = (-2isize) as *mut std::ffi::c_void;
+        #[cfg(not(target_os = "macos"))]
+        const RTLD_DEFAULT: *mut std::ffi::c_void = std::ptr::null_mut();
+
+        let sym = unsafe { dlsym(RTLD_DEFAULT, c"__huss_on_swap".as_ptr()) };
+        if !sym.is_null() {
+            let cb: extern "C" fn(*const u8, usize) = unsafe { std::mem::transmute(sym) };
+            let joined = keys.join("\n");
+            cb(joined.as_ptr(), joined.len());
+        }
+    }
+
     pub fn refresh() {
         if !dev_var("DEV").is_some_and(|v| v != "0") {
             return;
@@ -366,37 +431,44 @@ mod native {
         let Some(dir) = dev_var("DEV_DIR") else { return };
         let path = PathBuf::from(dir).join("native.json");
         let Some(stamp) = std::fs::metadata(&path).and_then(|m| m.modified()).ok() else { return };
-        let mut state = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 == Some(stamp) {
-            return;
+        let mut newly_loaded: Vec<String> = Vec::new();
+        {
+            let mut state = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+            if state.0 == Some(stamp) {
+                return;
+            }
+            state.0 = Some(stamp);
+            let Some(list) = std::fs::read_to_string(&path).ok().and_then(|t| strings(&t)) else {
+                return;
+            };
+            for file in list {
+                if state.1.contains(&file) {
+                    continue;
+                }
+                let Ok(c) = std::ffi::CString::new(file.clone()) else { continue };
+                // the handle is never closed: bodies the library registered may still be running. The
+                // symbols are global so that a library built later finds the functions with a new
+                // signature in this one
+                let handle = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+                if handle.is_null() {
+                    let err = unsafe { dlerror() };
+                    let why = if err.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().into_owned()
+                    };
+                    eprintln!("huss: could not load {file}: {why}");
+                }
+                if !handle.is_null() {
+                    HANDLES.lock().unwrap_or_else(|e| e.into_inner()).push(handle as usize);
+                    LOADED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    newly_loaded.push(crate_key(&file));
+                }
+                state.1.push(file);
+            }
         }
-        state.0 = Some(stamp);
-        let Some(list) = std::fs::read_to_string(&path).ok().and_then(|t| strings(&t)) else {
-            return;
-        };
-        for file in list {
-            if state.1.contains(&file) {
-                continue;
-            }
-            let Ok(c) = std::ffi::CString::new(file.clone()) else { continue };
-            // the handle is never closed: bodies the library registered may still be running. The
-            // symbols are global so that a library built later finds the functions with a new
-            // signature in this one
-            let handle = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
-            if handle.is_null() {
-                let err = unsafe { dlerror() };
-                let why = if err.is_null() {
-                    String::new()
-                } else {
-                    unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().into_owned()
-                };
-                eprintln!("huss: could not load {file}: {why}");
-            }
-            if !handle.is_null() {
-                HANDLES.lock().unwrap_or_else(|e| e.into_inner()).push(handle as usize);
-                LOADED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
-            }
-            state.1.push(file);
+        if !newly_loaded.is_empty() {
+            super::run_swap_hooks(&newly_loaded);
         }
     }
 }
