@@ -1147,7 +1147,18 @@ impl Hot {
         if !names.is_empty() {
             self.covered(&names)?;
         }
-        self.pkg_rebuilt.extend(rebuilt);
+        // Persist rebuilt metadata for:
+        // - internal split sub-crates (SVH-checked per-crate by `use_rebuilt` in `swap_split`), and
+        // - workspace packages whose dependents were actually rebuilt against them (generic or
+        //   exported const/macro changes). A plain body-only swap of a library like `shared` does
+        //   NOT rebuild its dependents, so persisting its `.rmeta` would collide with the old copy
+        //   referenced by sibling workspace crates.
+        for (k, v) in rebuilt {
+            let is_member = self.members.iter().any(|m| m.name == k);
+            if !is_member || changed.contains(&k) || const_producers.contains(&k) {
+                self.pkg_rebuilt.insert(k, v);
+            }
+        }
         Ok(())
     }
 
