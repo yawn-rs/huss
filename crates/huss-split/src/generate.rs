@@ -229,7 +229,12 @@ pub fn rewrite_text(text: &str, original: &Path) -> String {
 fn rewrite_text_now(text: &str, original: &Path) -> String {
     let Ok(ts) = text.parse::<TokenStream>() else { return text.to_string() };
     let lines = Lines::new(text);
-    let dir = original.parent().unwrap_or(Path::new("."));
+    let abs_original = if original.is_absolute() {
+        original.to_path_buf()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(original)).unwrap_or_else(|_| original.to_path_buf())
+    };
+    let dir = abs_original.parent().unwrap_or(Path::new("."));
     let mut edits = Vec::new();
     walk_tokens(ts, dir, &lines, text, &mut edits, true);
     edits.sort_by_key(|e| std::cmp::Reverse(e.0));
