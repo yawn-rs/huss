@@ -552,16 +552,15 @@ impl Lane {
         }
         let mut roots = vec![root.to_path_buf()];
         roots.extend(crates.iter().cloned());
-        // the commands of an earlier session stay valid while the manifests are the same
+        // the commands of an earlier session stay valid while the manifests are the same;
+        // when manifests changed, keep the log so fresh crates that cargo skips stay recorded
+        // once the next cargo build completes
         let kept = std::fs::read_to_string(log.with_extension("stamp"))
             .ok()
             .and_then(|t| t.trim().parse::<u64>().ok())
             .filter(|stamp| {
                 *stamp == manifest_stamp(root) && std::fs::metadata(&log).is_ok_and(|m| m.len() > 0)
             });
-        if kept.is_none() {
-            let _ = std::fs::write(&log, b"");
-        }
         Some(Lane {
             root: root.to_path_buf(),
             log,
@@ -619,7 +618,7 @@ impl Lane {
 
     /// The manifests are not the ones the recorded commands were made for: their `--extern`s and
     /// sources may be out of date, and only a cargo run (see `try_run`) brings them up to date
-    fn manifests_changed(&self) -> bool {
+    pub fn manifests_changed(&self) -> bool {
         self.stamp != manifest_stamp(&self.root)
     }
 
@@ -632,11 +631,12 @@ impl Lane {
         let prefix = format!("{crate_name}-");
         self.cmds
             .values()
-            .find(|c| {
+            .filter(|c| {
                 c.linked
                     && (c.key == crate_name || c.key.starts_with(&prefix))
                     && c.argv.iter().any(|a| a == "bin")
             })
+            .max_by_key(|c| (self.current.contains(&c.key), c.seq))
             .map(Recorded::from)
     }
 
@@ -648,7 +648,8 @@ impl Lane {
         self.learn();
         self.cmds
             .values()
-            .find(|c| c.linked && c.argv.iter().any(|a| a == "cdylib"))
+            .filter(|c| c.linked && c.argv.iter().any(|a| a == "cdylib"))
+            .max_by_key(|c| (self.current.contains(&c.key), c.seq))
             .map(Recorded::from)
     }
 
@@ -678,6 +679,15 @@ impl Lane {
 
     fn compact(&mut self) {
         self.learn();
+        if self.complete && !self.current.is_empty() {
+            let live_keys: HashSet<String> = self
+                .cmds
+                .values()
+                .filter(|c| live(c, &self.cmds, &self.current) || c.key.ends_with("-huss"))
+                .map(|c| c.key.clone())
+                .collect();
+            self.cmds.retain(|k, _| live_keys.contains(k));
+        }
         if self.cmds.is_empty() {
             return;
         }
@@ -735,11 +745,6 @@ impl Lane {
                 self.cmds.insert(c.key.clone(), c);
             }
         }
-    }
-
-    fn forget(&mut self) {
-        self.cmds.clear();
-        self.pos = std::fs::metadata(&self.log).map(|m| m.len()).unwrap_or(0);
     }
 
     /// Units whose sources are newer than their output, or `None` when that can't be told
@@ -810,10 +815,7 @@ impl Lane {
     /// Rebuilds what an edit touched by running rustc directly. `None` sends the build to cargo
     pub fn try_run(&mut self, kill: &KillGroup, on: &mut dyn FnMut(&Parsed)) -> Option<CargoRun> {
         let start = Instant::now();
-        let stamp = manifest_stamp(&self.root);
-        if stamp != self.stamp {
-            self.stamp = stamp;
-            self.forget();
+        if self.manifests_changed() {
             return None;
         }
         self.learn();
@@ -1001,5 +1003,87 @@ mod tests {
         assert!(!ok);
         assert_eq!(lines[0], "boom");
         assert!(lines[1].contains("exit status: 3"), "{lines:?}");
+    }
+
+    #[test]
+    fn manifest_change_keeps_fresh_crate_commands_and_prunes_stale_hashes() {
+        let dir = std::env::temp_dir().join(format!(
+            "huss-replay-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("Cargo.toml");
+        let log = dir.join("replay.log");
+        std::fs::write(&manifest, "[package]\nname = \"a\"\nversion = \"0.1.0\"\n").unwrap();
+
+        let append = |name: &str, hash: &str| {
+            let line = serde_json::json!({
+                "cwd": dir,
+                "argv": [
+                    "rustc",
+                    "--crate-name", name,
+                    "--out-dir", dir.join("deps"),
+                    "-C", format!("extra-filename=-{hash}"),
+                ],
+                "env": []
+            })
+            .to_string();
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+            writeln!(f, "{line}").unwrap();
+        };
+        let art = |name: &str, hash: &str, fresh: bool| Artifact {
+            name: name.into(),
+            kinds: vec!["lib".into()],
+            files: vec![dir.join("deps").join(format!("lib{name}-{hash}.rlib"))],
+            executable: None,
+            fresh,
+        };
+
+        // Initial cargo build records both `fresh_crate` and `dirty_crate`.
+        let mut lane = Lane::new(&dir, &[], log.clone()).unwrap();
+        lane.begin();
+        append("fresh_crate", "111");
+        append("dirty_crate", "aaa");
+        lane.note(&art("fresh_crate", "111", false));
+        lane.note(&art("dirty_crate", "aaa", false));
+        lane.complete();
+
+        assert!(lane.recorded("fresh_crate").is_some());
+        assert!(lane.recorded("dirty_crate").is_some());
+
+        // Manifest changes: `try_run` falls back to cargo, which only recompiles `dirty_crate`.
+        std::fs::write(&manifest, "[package]\nname = \"a\"\nversion = \"0.2.0\"\n").unwrap();
+        assert!(lane.manifests_changed());
+        assert!(lane.recorded("fresh_crate").is_none());
+        assert!(lane.try_run(&KillGroup::default(), &mut |_| {}).is_none());
+
+        lane.begin();
+        append("dirty_crate", "bbb");
+        lane.note(&art("fresh_crate", "111", true));
+        lane.note(&art("dirty_crate", "bbb", false));
+        lane.complete();
+
+        // Both crates remain recorded, and the obsolete `dirty_crate-aaa` hash was pruned.
+        assert!(!lane.manifests_changed());
+        assert!(lane.recorded("fresh_crate").is_some());
+        let dirty = lane.recorded("dirty_crate").unwrap();
+        assert!(dirty.argv.iter().any(|a| a == "extra-filename=-bbb"), "{:?}", dirty.argv);
+        assert!(!lane.cmds.contains_key("dirty_crate-aaa"));
+
+        // A new Lane started after another manifest change also preserves fresh crates.
+        std::fs::write(&manifest, "[package]\nname = \"a\"\nversion = \"0.3.0\"\n").unwrap();
+        let mut lane2 = Lane::new(&dir, &[], log.clone()).unwrap();
+        assert!(lane2.manifests_changed());
+        lane2.begin();
+        lane2.note(&art("fresh_crate", "111", true));
+        lane2.note(&art("dirty_crate", "bbb", true));
+        lane2.complete();
+        assert!(lane2.recorded("fresh_crate").is_some());
+        assert!(lane2.recorded("dirty_crate").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
