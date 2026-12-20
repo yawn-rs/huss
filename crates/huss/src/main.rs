@@ -10,10 +10,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the workspace here and run it, swapping the functions an edit changed
+    /// Build the workspace here and run it, swapping the functions an edit changed (with `--release`
+    /// or `--profile`, splits the build without hot-swap overhead and runs the binary directly)
     Run {
-        /// What `cargo build` gets (`-p bot`, `--bin bot`, `--features x`); what follows `--` goes
-        /// to the program
+        /// What `cargo build` gets (`-p bot`, `--bin bot`, `--release`, `--features x`); what follows
+        /// `--` goes to the program
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Build the workspace with crate splitting (without running it; `--release` / `--profile`
+    /// disables hot-swap instrumentation)
+    Build {
+        /// What `cargo build` gets (`--release`, `--profile server-release`, `-p bot`, `--locked`)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -61,6 +69,13 @@ fn main() -> ExitCode {
     }
     match Cli::parse().command {
         Command::Run { args } => match huss_core::hot::run(&args) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("huss: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Build { args } => match huss_core::hot::build_only(&args) {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("huss: {e}");

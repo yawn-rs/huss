@@ -21,6 +21,32 @@ use std::time::{Duration, Instant};
 
 pub const DIR_ENV: &str = "YAWN_HOT_DIR";
 const RUNTIME_ENV: &str = "YAWN_HOT_RT";
+pub const RELEASE_ENV: &str = "HUSS_RELEASE";
+
+pub fn is_release() -> bool {
+    std::env::var_os(RELEASE_ENV).is_some()
+}
+
+fn is_release_args(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == "--release" || a == "-r" {
+            return true;
+        }
+        if a == "--profile" {
+            if let Some(p) = iter.next()
+                && p != "dev"
+            {
+                return true;
+            }
+        } else if let Some(p) = a.strip_prefix("--profile=")
+            && p != "dev"
+        {
+            return true;
+        }
+    }
+    false
+}
 /// The runtime without the constant that carries its own text
 fn runtime_source() -> &'static str {
     huss_runtime::SOURCE.split("// huss:source").next().unwrap_or(huss_runtime::SOURCE)
@@ -351,12 +377,16 @@ pub struct Rewritten {
     root_file: PathBuf,
     pub(crate) pkg: String,
     pub(crate) hot: PathBuf,
+    pub(crate) release: bool,
 }
 
 impl Rewritten {
     /// Leaves the functions the compiler refused as they are, and makes the copy again. `false`
     /// when there was nothing new to leave out
     pub fn exclude(&self, held: &[String]) -> bool {
+        if self.release {
+            return false;
+        }
         let known = exclusions(&self.pkg);
         let fresh: Vec<String> = blamed(held, &self.copy).into_iter().filter(|n| !known.contains(n)).collect();
         let Some(file) = exclusion_file(&self.pkg) else { return false };
@@ -377,7 +407,7 @@ impl Rewritten {
 
 pub fn rewrite(argv: &mut Vec<String>) -> Option<Rewritten> {
     let hot = PathBuf::from(std::env::var_os(DIR_ENV)?);
-    let runtime = std::env::var_os(RUNTIME_ENV)?;
+    let release = is_release();
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
     let pkg = std::env::var("CARGO_PKG_NAME").ok()?;
     if argv.iter().any(|a| a == "proc-macro" || a == "--test") {
@@ -391,6 +421,11 @@ pub fn rewrite(argv: &mut Vec<String>) -> Option<Rewritten> {
         let p = PathBuf::from(&argv[at]);
         if p.is_absolute() { p } else { cwd.join(p) }
     };
+    if release {
+        let src_dir = root_file.parent().unwrap_or(Path::new(".")).to_path_buf();
+        return Some(Rewritten { copy: src_dir.clone(), src_dir, root_file, pkg, hot, release: true });
+    }
+    let runtime = std::env::var_os(RUNTIME_ENV)?;
     let (copy, src_dir) = mirror_copy(&hot, &pkg, &manifest_dir, &root_file);
     let mirror_root = match mirror_tree(&pkg, &root_file, &copy) {
         Ok(p) => p,
@@ -418,7 +453,7 @@ pub fn rewrite(argv: &mut Vec<String>) -> Option<Rewritten> {
         argv.push("-C".into());
         argv.push("link-arg=-Wl,--no-gc-sections".into());
     }
-    Some(Rewritten { copy, src_dir, root_file, pkg, hot })
+    Some(Rewritten { copy, src_dir, root_file, pkg, hot, release: false })
 }
 
 /// The dependency file names the files of the copy; cargo has to see the sources
@@ -613,6 +648,11 @@ struct Hot {
     asset_owners: BTreeSet<PathBuf>,
     /// Non-`.rs` asset files changed in the current batch (used to re-run matching build.rs checks)
     changed_assets: BTreeSet<PathBuf>,
+    /// True after a full rebuild fails so the next change retries the rebuild instead of trying a swap
+    /// against half-built split crates or a stale running binary
+    needs_rebuild: bool,
+    /// Release / non-dev profile build: split crates in parallel without hot-swap instrumentation
+    release: bool,
 }
 
 impl Hot {
@@ -672,12 +712,14 @@ impl Hot {
             return Err(HotError::new("the build failed"));
         }
         let exe = exe.ok_or_else(|| HotError::new("the build made no executable (pass `-p <package>` or `--bin <name>`)"))?;
-        self.native.set_app_exe(&exe);
-        self.native.reset(&self.run_dir);
-        let _ = std::fs::remove_dir_all(self.hot.join("native-tmp"));
         self.exe = exe;
-        self.splits = crate::split::load_plans(&self.hot);
-        self.snapshot();
+        if !self.release {
+            self.native.set_app_exe(&self.exe);
+            self.native.reset(&self.run_dir);
+            let _ = std::fs::remove_dir_all(self.hot.join("native-tmp"));
+            self.splits = crate::split::load_plans(&self.hot);
+            self.snapshot();
+        }
         say(format!("built in {:.1}s", t.elapsed().as_secs_f32()));
         Ok(())
     }
@@ -1741,7 +1783,9 @@ impl Hot {
                     Fail::Side(e, errors) => {
                         self.print_errors(&errors);
                         match e {
-                            SideError::Failed if structural => Swap::Restart("the crates of the package are cut differently now".into()),
+                            SideError::Failed if structural && is_split_mismatch_error(&errors) => {
+                                Swap::Restart("the crates of the package are cut differently now".into())
+                            }
                             SideError::Failed => Swap::Broken,
                             other => Swap::Restart(format!("{other:?}")),
                         }
@@ -1936,13 +1980,25 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Builds the workspace and runs the program, swapping the functions an edit changed. `args` is what
-/// `cargo build` gets; what follows `--` goes to the program
+/// Builds the workspace and runs the program, swapping the functions an edit changed. With
+/// `--release` or a non-dev `--profile`, builds with crate splitting (no hot-swap overhead) and
+/// runs the binary directly. `args` is what `cargo build` gets; what follows `--` goes to the
+/// program
 pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
+    run_with(args, false)
+}
+
+/// Builds the workspace with crate splitting and exits without running the program
+pub fn build_only(args: &[String]) -> Result<ExitCode, HotError> {
+    run_with(args, true)
+}
+
+fn run_with(args: &[String], build_only: bool) -> Result<ExitCode, HotError> {
     let (cargo_args, program_args): (Vec<String>, Vec<String>) = match args.iter().position(|a| a == "--") {
         Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
         None => (args.to_vec(), Vec::new()),
     };
+    let release = is_release_args(&cargo_args);
     let cwd = std::env::current_dir().map_err(|e| HotError::new(e.to_string()))?;
     let _ = LAUNCH_DIR.set(cwd.clone());
     let (ws, members) = members(&cwd)?;
@@ -1965,12 +2021,19 @@ pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
     let _ = std::fs::remove_file(hot.join("not-hot.log"));
     // SAFETY: nothing else runs yet
     unsafe { std::env::set_var(DIR_ENV, &hot) };
-    let (runtime, runtime_rebuilt) = build_runtime(&hot)?;
-    let lane = Lane::new(&ws, &[], hot.join("replay.log"))
+    let runtime = if release {
+        None
+    } else {
+        let (rt, rebuilt) = build_runtime(&hot)?;
+        Some((rt, rebuilt))
+    };
+    let lane = Lane::new(&ws, &[], hot.join(if release { "replay-release.log" } else { "replay.log" }))
         .ok_or_else(|| HotError::new("rustc is already wrapped (RUSTC_WORKSPACE_WRAPPER or YAWN_NO_REPLAY is set)"))?;
     // a log that was started over (or a rebuilt huss_runtime with a new SVH) has stale
     // fingerprints for workspace crates: rebuild them once against the current runtime
-    if runtime_rebuilt || std::fs::metadata(hot.join("replay.log")).map(|m| m.len() == 0).unwrap_or(true) {
+    if let Some((_, runtime_rebuilt)) = &runtime
+        && (*runtime_rebuilt || std::fs::metadata(hot.join("replay.log")).map(|m| m.len() == 0).unwrap_or(true))
+    {
         let mut names: BTreeSet<String> = members.iter().map(|m| m.name.replace('-', "_")).collect();
         if let Ok(rd) = std::fs::read_dir(hot.join("mirror")) {
             for e in rd.flatten() {
@@ -1982,12 +2045,16 @@ pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
     }
     // what a copy leaves out is found again when its crate is compiled; a crate that cargo finds
     // fresh keeps what was found for it
-    if !lane.kept() {
+    if !release && !lane.kept() {
         let _ = std::fs::remove_dir_all(hot.join("exclude"));
     }
     let mut env = lane.env();
     env.push((DIR_ENV.into(), hot.to_string_lossy().into_owned()));
-    env.push((RUNTIME_ENV.into(), runtime.to_string_lossy().into_owned()));
+    if release {
+        env.push((RELEASE_ENV.into(), "1".into()));
+    } else if let Some((rt, _)) = &runtime {
+        env.push((RUNTIME_ENV.into(), rt.to_string_lossy().into_owned()));
+    }
     env.push(("CARGO_TARGET_DIR".into(), hot.join("target").to_string_lossy().into_owned()));
     let mut h = Hot {
         ws: ws.clone(),
@@ -2018,14 +2085,25 @@ pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
         pkg_rebuilt: BTreeMap::new(),
         asset_owners: BTreeSet::new(),
         changed_assets: BTreeSet::new(),
+        needs_rebuild: false,
+        release,
     };
     let _ = std::fs::remove_dir_all(h.hot.join("split-off"));
     h.build()?;
     if let Ok(mut lane) = h.lane.lock() {
         lane.keep();
     }
-    if std::env::var_os("HUSS_BUILD_ONLY").is_some() {
+    if build_only || std::env::var_os("HUSS_BUILD_ONLY").is_some() {
         return Ok(ExitCode::SUCCESS);
+    }
+    if release {
+        say(format!("running {}", h.exe.display()));
+        let status = Command::new(&h.exe)
+            .args(&h.program_args)
+            .current_dir(&ws)
+            .status()
+            .map_err(|e| HotError::new(format!("cannot start {}: {e}", h.exe.display())))?;
+        return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
     }
     let mut running = spawn(&h.exe, &ws, &run_dir, &h.program_args)?;
     say(format!("running {}", h.exe.display()));
@@ -2171,6 +2249,10 @@ pub fn run(args: &[String]) -> Result<ExitCode, HotError> {
                 continue;
             }
         }
+        if h.needs_rebuild {
+            restart(&mut h, &mut running)?;
+            continue;
+        }
         if !manifests
             && let Some(packages) = h.swappable(&sources)
         {
@@ -2209,8 +2291,9 @@ fn restart(h: &mut Hot, running: &mut Run) -> Result<(), HotError> {
         stop(running);
     }
     say("rebuilding");
+    h.needs_rebuild = true;
     match h.build() {
-        Ok(()) => {}
+        Ok(()) => h.needs_rebuild = false,
         Err(e) => {
             say(format!("{e}; waiting for a change"));
             return Ok(());
@@ -2692,6 +2775,18 @@ fn check_build_script(
     }
 }
 
+fn is_split_mismatch_error(errors: &[String]) -> bool {
+    errors.iter().any(|e| {
+        e.contains("[E0460]")
+            || e.contains("[E0463]")
+            || e.contains("[E0464]")
+            || e.contains("[E0465]")
+            || e.contains("[E0514]")
+            || e.contains("found possibly newer version of crate")
+            || e.contains("can't find crate for")
+    })
+}
+
 fn format_diag(d: &crate::cargo::Diagnostic) -> String {
     if let Some(rendered) = d.rendered.as_deref()
         && !rendered.is_empty()
@@ -2711,6 +2806,22 @@ use crate::classify::meaningful;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_mismatch_error_ignores_normal_user_compile_errors() {
+        assert!(!is_split_mismatch_error(&[
+            "\0error[E0369]: binary operation `==` cannot be applied to type `RecapKind`".into(),
+        ]));
+        assert!(!is_split_mismatch_error(&[
+            "\0error[E0308]: mismatched types".into(),
+        ]));
+        assert!(is_split_mismatch_error(&[
+            "\0error[E0460]: found possibly newer version of crate `foo` which `bar` depends on".into(),
+        ]));
+        assert!(is_split_mismatch_error(&[
+            "\0error[E0463]: can't find crate for `bytemate__foo`".into(),
+        ]));
+    }
 
     #[test]
     fn public_const_distinguishes_visibility() {

@@ -113,7 +113,8 @@ pub enum Outcome {
 
 pub fn compile(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> Command + Sync)) -> Outcome {
     let outcome = compile_groups(argv, r, rustc);
-    if !matches!(outcome, Outcome::Split { .. })
+    if !r.release
+        && !matches!(outcome, Outcome::Split { .. })
         && let Some(root) = argv.iter().enumerate().skip(1).find_map(|(i, a)| {
             (a.ends_with(".rs") && !a.starts_with('-') && !matches!(argv[i - 1].as_str(), "--extern" | "-L"))
                 .then(|| PathBuf::from(a))
@@ -142,7 +143,8 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
         return Outcome::Whole;
     };
     // the marker that loads the swapped code goes to the crate that names the others
-    if let Ok(text) = std::fs::read_to_string(&root)
+    if !r.release
+        && let Ok(text) = std::fs::read_to_string(&root)
         && let Some(stripped) = text.strip_suffix(START)
     {
         let _ = std::fs::write(&root, stripped);
@@ -166,7 +168,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     if plan.groups.len() < MIN_CRATES {
         return Outcome::Whole;
     }
-    let split_dir = r.hot.join("split").join(&r.pkg);
+    let split_dir = r.hot.join(if r.release { "split-release" } else { "split" }).join(&r.pkg);
     let crates = match huss_split::generate(&module, &analysis, &plan, &pkg, &split_dir, bin) {
         Ok(c) => c,
         Err(_) => return Outcome::Whole,
@@ -188,7 +190,11 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     let mut failed: Option<Vec<String>> = None;
     let mut killed: Option<i32> = None;
     let mut product: BTreeMap<String, u64> = BTreeMap::new();
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let workers = std::env::var("CARGO_BUILD_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
     let (tx, rx) = std::sync::mpsc::channel::<(String, bool, Option<i32>, Vec<String>, u64)>();
     let mut running = 0usize;
     let text_hash = |paths: &[PathBuf], extra: &[u64], argv: &[String]| -> u64 {
@@ -312,7 +318,9 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     for c in &groups {
         named.extend(["--extern".into(), format!("{}={}", c.name, rlib(&c.name).display())]);
     }
-    if let Ok(mut text) = std::fs::read_to_string(&facade.root_file) {
+    if !r.release
+        && let Ok(mut text) = std::fs::read_to_string(&facade.root_file)
+    {
         text.push_str(START);
         let _ = std::fs::write(&facade.root_file, text);
     }
