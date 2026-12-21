@@ -593,6 +593,8 @@ fn copy_tree(
 ) -> Result<(), String> {
     for c in &m.children {
         if c.inline {
+            // the files of the `mod x;` inside it are copied too
+            copy_tree(c, src_root, out, copies, counter)?;
             continue;
         }
         let target = match c.file.strip_prefix(src_root) {
@@ -615,7 +617,7 @@ fn copy_tree(
             }
             let text = std::fs::read_to_string(&c.file).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
-            let new = rewrite_text(&text, &c.file);
+            let new = rewrite_text(&pin_children(c, &text, src_root, out), &c.file);
             if std::fs::read_to_string(&target).ok().as_deref() != Some(new.as_str()) {
                 std::fs::write(&target, new).map_err(|e| e.to_string())?;
             }
@@ -627,6 +629,43 @@ fn copy_tree(
         copy_tree(c, src_root, out, copies, counter)?;
     }
     Ok(())
+}
+
+/// The text of `m`'s file with `#[path]` on each `mod x;` that has none, naming the copy of its file.
+/// The copy is loaded by `#[path]`, and rustc reads the `mod x;` of such a file as it does those of
+/// a `mod.rs`: `a.rs` with `mod b;` would look for `b.rs` next to it instead of `a/b.rs`
+fn pin_children(m: &Module, text: &str, src_root: &Path, out: &Path) -> String {
+    fn declared<'a>(m: &'a Module, found: &mut Vec<&'a Module>) {
+        for c in &m.children {
+            if c.inline {
+                declared(c, found);
+            } else {
+                found.push(c);
+            }
+        }
+    }
+    let mut children = Vec::new();
+    declared(m, &mut children);
+    let lines = Lines::new(text);
+    let mut edits: Vec<(usize, String)> = m
+        .decls
+        .iter()
+        .filter_map(|d| {
+            let c = children.iter().find(|c| c.name == d.name && c.file == d.file)?;
+            if crate::path_attr(&c.attrs).is_some() {
+                return None;
+            }
+            let rel = c.file.strip_prefix(src_root).ok()?;
+            let at = lines.offset(text, d.start.0, d.start.1);
+            Some((at, format!("#[path = {:?}] ", out.join("src").join(rel).to_string_lossy())))
+        })
+        .collect();
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut text = text.to_string();
+    for (at, attr) in edits {
+        text.insert_str(at, &attr);
+    }
+    text
 }
 
 static COPIED: std::sync::Mutex<BTreeMap<(PathBuf, PathBuf), (std::time::SystemTime, u64)>> =
