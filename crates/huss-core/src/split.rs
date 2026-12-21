@@ -18,6 +18,15 @@ fn threshold() -> usize {
     std::env::var("HUSS_SPLIT_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(1000)
 }
 
+fn release_threshold() -> usize {
+    if let Ok(v) = std::env::var("HUSS_SPLIT_LINES")
+        && let Ok(n) = v.parse()
+    {
+        return n;
+    }
+    std::env::var("HUSS_RELEASE_SPLIT_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(8000)
+}
+
 fn value<'a>(argv: &'a [String], flag: &str) -> Option<&'a String> {
     argv.iter().position(|a| a == flag).and_then(|i| argv.get(i + 1))
 }
@@ -163,8 +172,13 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     if huss_split::has_macro_use(&module) {
         return Outcome::Whole;
     }
-    let analysis = huss_split::analyze(&module, threshold());
+    let thresh = if r.release { release_threshold() } else { threshold() };
+    if r.release && module.lines < thresh {
+        return Outcome::Whole;
+    }
+    let analysis = huss_split::analyze(&module, thresh);
     let plan = huss_split::plan(&analysis);
+    let plan = if r.release { huss_split::coalesce(plan, &analysis, thresh) } else { plan };
     if plan.groups.len() < MIN_CRATES {
         return Outcome::Whole;
     }
@@ -180,11 +194,43 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     for c in &groups {
         let deps: Vec<(String, PathBuf)> = c.deps.iter().map(|d| (d.clone(), rlib(d))).collect();
         let built = argv_for(argv, &root, &c.name, &c.root_file, &deps);
-        let _ = std::fs::write(c.root_file.with_file_name("argv.txt"), built.join("\n"));
-        jobs.insert(c.name.clone(), (argv_for(argv, &root, &c.name, &c.root_file, &deps), c.deps.clone()));
+        if !r.release {
+            let _ = std::fs::write(c.root_file.with_file_name("argv.txt"), built.join("\n"));
+        }
+        jobs.insert(c.name.clone(), (built, c.deps.clone()));
     }
     write_plan(r, &crates, &root, bin);
     let by_name: BTreeMap<&str, &huss_split::Crate> = groups.iter().map(|c| (c.name.as_str(), *c)).collect();
+    // Critical-path priority: compile crates that unblock the most downstream work (and larger
+    // crates) first, instead of alphabetical order which can starve cores behind `bot_core`.
+    let priority: BTreeMap<String, (usize, u64)> = {
+        let mut rev: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, (_, deps)) in &jobs {
+            for d in deps {
+                rev.entry(d.as_str()).or_default().push(name.as_str());
+            }
+        }
+        jobs.keys()
+            .map(|name| {
+                let mut seen: BTreeSet<&str> = BTreeSet::new();
+                let mut stack = vec![name.as_str()];
+                while let Some(cur) = stack.pop() {
+                    if let Some(nexts) = rev.get(cur) {
+                        for &nx in nexts {
+                            if seen.insert(nx) {
+                                stack.push(nx);
+                            }
+                        }
+                    }
+                }
+                let bytes: u64 = by_name
+                    .get(name.as_str())
+                    .map(|c| c.files.iter().filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len())).sum())
+                    .unwrap_or(0);
+                (name.clone(), (seen.len(), bytes))
+            })
+            .collect()
+    };
     let mut done: BTreeSet<String> = BTreeSet::new();
     let mut started: BTreeSet<String> = BTreeSet::new();
     let mut failed: Option<Vec<String>> = None;
@@ -197,6 +243,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
         .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
     let (tx, rx) = std::sync::mpsc::channel::<(String, bool, Option<i32>, Vec<String>, u64)>();
     let mut running = 0usize;
+    let sibling_names: BTreeSet<&str> = jobs.keys().map(String::as_str).collect();
     let text_hash = |paths: &[PathBuf], extra: &[u64], argv: &[String]| -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -204,7 +251,8 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
         extra.hash(&mut h);
         for w in argv.windows(2) {
             if w[0] == "--extern"
-                && let Some((_, path)) = w[1].split_once('=')
+                && let Some((crate_name, path)) = w[1].split_once('=')
+                && !sibling_names.contains(crate_name.trim_start_matches("noprelude:"))
                 && let Ok(meta) = std::fs::metadata(path)
             {
                 meta.len().hash(&mut h);
@@ -220,13 +268,18 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     std::thread::scope(|scope| {
         loop {
             if failed.is_none() {
-                let ready: Vec<String> = jobs
+                let mut ready: Vec<String> = jobs
                     .iter()
                     .filter(|(n, (_, deps))| {
                         !started.contains(*n) && deps.iter().all(|d| done.contains(d))
                     })
                     .map(|(n, _)| n.clone())
                     .collect();
+                ready.sort_by(|a, b| {
+                    let pa = priority.get(a).copied().unwrap_or((0, 0));
+                    let pb = priority.get(b).copied().unwrap_or((0, 0));
+                    pb.cmp(&pa).then_with(|| a.cmp(b))
+                });
                 for name in ready {
                     if running >= workers {
                         break;

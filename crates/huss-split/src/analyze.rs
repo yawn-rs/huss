@@ -1031,3 +1031,223 @@ fn scc(nodes: &[usize], deps: &[BTreeSet<usize>]) -> Vec<Vec<usize>> {
     }
     s.out
 }
+
+/// Merges small non-root groups in a split plan into coarser clusters up to `target_lines`
+/// without introducing cycles into the dependency DAG. Used in release builds to avoid paying
+/// hundreds of `rustc` startups and metadata loads for tiny modules while keeping module-level
+/// parallelism and incremental rebuilds.
+pub fn coalesce(plan: Plan, a: &Analysis, target_lines: usize) -> Plan {
+    if target_lines == 0 || plan.groups.len() <= 2 {
+        return plan;
+    }
+    let max_lines = target_lines.saturating_mul(3) / 2;
+    let n = plan.groups.len();
+    let mut alive = vec![true; n];
+    let mut units: Vec<Vec<usize>> = plan.groups.iter().map(|g| g.units.clone()).collect();
+    let mut lines: Vec<usize> = plan.groups.iter().map(|g| g.lines).collect();
+    let mut deps: Vec<BTreeSet<usize>> = plan.groups.iter().map(|g| g.deps.clone()).collect();
+    let root = plan.root;
+
+    // Shared prefix length between two groups' representative module paths, so sibling modules
+    // (e.g. `bot_misc::afk` and `bot_misc::onboarding`) coalesce together first.
+    let prefix_of = |g_units: &[usize]| -> &[String] {
+        g_units.first().map(|&u| a.units[u].path.as_slice()).unwrap_or(&[])
+    };
+    let shared_prefix = |a_path: &[String], b_path: &[String]| -> usize {
+        a_path.iter().zip(b_path.iter()).take_while(|(x, y)| x == y).count()
+    };
+
+    // Whether `dst` is reachable from `src` through at least one intermediate node (path length >= 2).
+    let reaches_indirectly = |deps: &[BTreeSet<usize>], alive: &[bool], src: usize, dst: usize| -> bool {
+        let mut stack: Vec<usize> = deps[src]
+            .iter()
+            .copied()
+            .filter(|&x| alive[x] && x != dst)
+            .collect();
+        let mut seen = vec![false; deps.len()];
+        seen[src] = true;
+        while let Some(cur) = stack.pop() {
+            if seen[cur] {
+                continue;
+            }
+            seen[cur] = true;
+            for &next in &deps[cur] {
+                if !alive[next] {
+                    continue;
+                }
+                if next == dst {
+                    return true;
+                }
+                if !seen[next] {
+                    stack.push(next);
+                }
+            }
+        }
+        false
+    };
+
+    let mut failed: BTreeSet<usize> = BTreeSet::new();
+    loop {
+        // Pick the smallest non-root group below `target_lines` that hasn't failed to find a partner.
+        let Some(g) = (0..n)
+            .filter(|&i| alive[i] && i != root && lines[i] < target_lines && !failed.contains(&i))
+            .min_by_key(|&i| (lines[i], i))
+        else {
+            break;
+        };
+
+        let g_prefix = prefix_of(&units[g]);
+        let mut best: Option<((usize, usize, std::cmp::Reverse<usize>), usize)> = None;
+        for p in 0..n {
+            if !alive[p] || p == root || p == g {
+                continue;
+            }
+            if lines[g] + lines[p] > max_lines {
+                continue;
+            }
+            // Merging g and p creates a cycle iff there is a path of length >= 2 between them.
+            if reaches_indirectly(&deps, &alive, g, p) || reaches_indirectly(&deps, &alive, p, g) {
+                continue;
+            }
+            let pref = shared_prefix(g_prefix, prefix_of(&units[p]));
+            let direct = usize::from(deps[g].contains(&p) || deps[p].contains(&g));
+            let score = (pref, direct, std::cmp::Reverse(lines[p]));
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, p));
+            }
+        }
+
+        let Some((_, p)) = best else {
+            failed.insert(g);
+            continue;
+        };
+
+        // Merge `g` into `p`.
+        let g_units = std::mem::take(&mut units[g]);
+        units[p].extend(g_units);
+        units[p].sort_unstable();
+        lines[p] += lines[g];
+        let g_deps = std::mem::take(&mut deps[g]);
+        for d in g_deps {
+            if d != p && alive[d] {
+                deps[p].insert(d);
+            }
+        }
+        deps[p].remove(&g);
+        deps[p].remove(&p);
+        for i in 0..n {
+            if alive[i] && i != g && deps[i].remove(&g) && i != p {
+                deps[i].insert(p);
+            }
+        }
+        alive[g] = false;
+        // Merging changes topology; previously unmergeable small groups may now have a partner.
+        failed.clear();
+    }
+
+    let mut remap = vec![0usize; n];
+    let mut next_id = 0usize;
+    for i in 0..n {
+        if alive[i] {
+            remap[i] = next_id;
+            next_id += 1;
+        }
+    }
+    let groups: Vec<Group> = (0..n)
+        .filter(|&i| alive[i])
+        .map(|i| Group {
+            units: std::mem::take(&mut units[i]),
+            lines: lines[i],
+            deps: deps[i].iter().filter(|&&d| alive[d]).map(|&d| remap[d]).collect(),
+        })
+        .collect();
+
+    Plan {
+        used: plan.used,
+        root: remap[root],
+        groups,
+        edges: plan.edges,
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    fn dummy_analysis(paths: &[&[&str]]) -> Analysis {
+        let units = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Unit {
+                name: p.last().copied().unwrap_or("(root)").to_string(),
+                path: p.iter().map(|s| s.to_string()).collect(),
+                own: i == 0,
+                lines: 100,
+                refs: Refs::default(),
+                defs: Defs::default(),
+            })
+            .collect();
+        Analysis {
+            units,
+            aliases: Aliases::new(),
+            globs: Vec::new(),
+            int_globs: BTreeMap::new(),
+            ext_globs: BTreeSet::new(),
+            modules: BTreeSet::new(),
+            inline: BTreeSet::new(),
+            exported: BTreeSet::new(),
+            items: BTreeSet::new(),
+            trace: std::cell::RefCell::new(Vec::new()),
+            glob_hits: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn coalesce_merges_siblings_and_avoids_cycles() {
+        // 0: root, 1: a::x (300), 2: a::y (300), 3: b::z (300)
+        // edges: 3 -> 2 -> 1 (so merging 3 and 1 would create cycle 3 <-> 2!)
+        let a = dummy_analysis(&[&[], &["a", "x"], &["a", "y"], &["b", "z"]]);
+        let plan = Plan {
+            used: vec![BTreeSet::new(); 4],
+            root: 0,
+            groups: vec![
+                Group { units: vec![0], lines: 50, deps: BTreeSet::new() },
+                Group { units: vec![1], lines: 300, deps: BTreeSet::new() },
+                Group { units: vec![2], lines: 300, deps: BTreeSet::from([1]) },
+                Group { units: vec![3], lines: 300, deps: BTreeSet::from([2]) },
+            ],
+            edges: vec![BTreeSet::new(); 4],
+        };
+        let out = coalesce(plan, &a, 800);
+        // Root must remain isolated with unit 0.
+        assert_eq!(out.groups[out.root].units, vec![0]);
+        // All 4 units preserved, and merged into 2 crates (root + combined 1,2,3).
+        let all_units: BTreeSet<usize> = out.groups.iter().flat_map(|g| g.units.iter().copied()).collect();
+        assert_eq!(all_units, BTreeSet::from([0, 1, 2, 3]));
+        assert_eq!(out.groups.len(), 2);
+        // Acyclic check via SCC: every SCC must have size 1.
+        let deps: Vec<BTreeSet<usize>> = out.groups.iter().map(|g| g.deps.clone()).collect();
+        let nodes: Vec<usize> = (0..out.groups.len()).collect();
+        assert!(scc(&nodes, &deps).iter().all(|c| c.len() == 1));
+    }
+
+    #[test]
+    fn coalesce_respects_cycle_blocker() {
+        // 0: root, 1: a (300), 2: mid (2000, too large to merge), 3: b (300)
+        // edges: 3 -> 2 -> 1. Merging 1 and 3 would create cycle through 2, so they must NOT merge.
+        let a = dummy_analysis(&[&[], &["a"], &["mid"], &["b"]]);
+        let plan = Plan {
+            used: vec![BTreeSet::new(); 4],
+            root: 0,
+            groups: vec![
+                Group { units: vec![0], lines: 50, deps: BTreeSet::new() },
+                Group { units: vec![1], lines: 300, deps: BTreeSet::new() },
+                Group { units: vec![2], lines: 2000, deps: BTreeSet::from([1]) },
+                Group { units: vec![3], lines: 300, deps: BTreeSet::from([2]) },
+            ],
+            edges: vec![BTreeSet::new(); 4],
+        };
+        let out = coalesce(plan, &a, 800);
+        assert_eq!(out.groups.len(), 4);
+    }
+}
