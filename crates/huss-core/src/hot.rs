@@ -644,6 +644,10 @@ struct Hot {
     /// Metadata of workspace packages (and their split sub-crates) rebuilt in earlier swaps,
     /// so later swaps of dependent packages keep seeing the updated constants and macros
     pkg_rebuilt: BTreeMap<String, PathBuf>,
+    /// Library packages whose public items/files changed during a swap without rebuilding their
+    /// facade `.rmeta`. If a downstream package fails to resolve an item from one of these, huss
+    /// triggers a full rebuild instead of treating it as a user compile error.
+    stale_facades: BTreeSet<String>,
     /// Owner `.rs` files marked dirty by a watched non-`.rs` asset change (force fresh rustc)
     asset_owners: BTreeSet<PathBuf>,
     /// Non-`.rs` asset files changed in the current batch (used to re-run matching build.rs checks)
@@ -740,6 +744,7 @@ impl Hot {
         self.layout_wide.clear();
         self.layout_names.clear();
         self.pkg_rebuilt.clear();
+        self.stale_facades.clear();
         for m in &self.members {
             let mut files = Vec::new();
             collect(&m.dir.join("src"), &mut files);
@@ -761,12 +766,17 @@ impl Hot {
         let mut generic_changed = Vec::new();
         let mut names: Vec<String> = Vec::new();
         let mut changed_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut stale_facades: Vec<String> = Vec::new();
         for f in files {
             let m = self.member_of(f)?;
+            let has_dependents = !self.dependents(&BTreeSet::from([m.name.clone()])).is_empty();
             let new = mirrored(&m.name, &m.dir.join("src"), f).ok()?;
             let Some(old) = self.state.get(f) else {
                 // a file the program was not built with: all of it is new to the program
                 if self.splits.contains_key(&m.name) {
+                    if has_dependents {
+                        stale_facades.push(m.name.clone());
+                    }
                     packages.insert(m.name.clone());
                     continue;
                 }
@@ -781,6 +791,9 @@ impl Hot {
                     .collect()
             };
             let (a, b) = (marks(old), marks(&new));
+            if a != b && has_dependents && has_added_or_removed_item(old, &new) {
+                stale_facades.push(m.name.clone());
+            }
             let moved = if a.is_empty() || a == b { Some(Vec::new()) } else { only_adds(old, &new) };
             let moved = moved.map(|list| {
                 list.into_iter()
@@ -824,6 +837,7 @@ impl Hot {
         }
         self.generic_changed.extend(generic_changed);
         self.generic_names.extend(names);
+        self.stale_facades.extend(stale_facades);
         for (pkg, pkg_names) in changed_names {
             self.changed_names.entry(pkg).or_default().extend(pkg_names);
         }
@@ -862,7 +876,41 @@ impl Hot {
         found
     }
 
-    /// The path of a file of a mirror as the person knows it
+    /// If `pkg` failed to resolve a symbol from a workspace dependency whose exports changed in an
+    /// earlier swap (without rebuilding its facade `.rmeta`), returns that dependency's name so
+    /// huss can trigger a full rebuild instead of treating it as a broken user edit.
+    fn stale_dep_error(&self, pkg: &str, errors: &[String]) -> Option<String> {
+        if self.stale_facades.is_empty() {
+            return None;
+        }
+        let deps = self.dependencies(pkg);
+        let stale: Vec<(&String, String)> = deps
+            .iter()
+            .filter(|d| self.stale_facades.contains(*d))
+            .map(|d| (d, d.replace('-', "_")))
+            .collect();
+        if stale.is_empty() {
+            return None;
+        }
+        for err in errors {
+            let is_resolve_err = err.contains("[E0425]")
+                || err.contains("[E0432]")
+                || err.contains("[E0433]")
+                || err.contains("[E0412]")
+                || err.contains("[E0599]")
+                || err.contains("[E0603]")
+                || err.contains("[E0609]");
+            if !is_resolve_err {
+                continue;
+            }
+            for (pkg_name, crate_name) in &stale {
+                if mentions_word(err, crate_name) {
+                    return Some((*pkg_name).clone());
+                }
+            }
+        }
+        None
+    }
     fn real_path(&self, text: &str) -> String {
         let mut out = text.to_string();
         for m in &self.members {
@@ -1162,7 +1210,13 @@ impl Hot {
             .map_err(|e| {
                 self.print_errors(&errors);
                 match e {
-                    SideError::Failed => Swap::Broken,
+                    SideError::Failed => {
+                        if let Some(dep) = self.stale_dep_error(p, &errors) {
+                            Swap::Restart(format!("{dep} has new or changed exports not yet in its compiled metadata"))
+                        } else {
+                            Swap::Broken
+                        }
+                    }
                     other => Swap::Restart(format!("{other:?}")),
                 }
             })?;
@@ -1786,7 +1840,13 @@ impl Hot {
                             SideError::Failed if structural && is_split_mismatch_error(&errors) => {
                                 Swap::Restart("the crates of the package are cut differently now".into())
                             }
-                            SideError::Failed => Swap::Broken,
+                            SideError::Failed => {
+                                if let Some(dep) = self.stale_dep_error(p, &errors) {
+                                    Swap::Restart(format!("{dep} has new or changed exports not yet in its compiled metadata"))
+                                } else {
+                                    Swap::Broken
+                                }
+                            }
                             other => Swap::Restart(format!("{other:?}")),
                         }
                     }
@@ -1857,7 +1917,13 @@ impl Hot {
             .map_err(|e| {
                 self.print_errors(&errors);
                 match e {
-                    SideError::Failed => Swap::Broken,
+                    SideError::Failed => {
+                        if let Some(dep) = self.stale_dep_error(p, &errors) {
+                            Swap::Restart(format!("{dep} has new or changed exports not yet in its compiled metadata"))
+                        } else {
+                            Swap::Broken
+                        }
+                    }
                     other => Swap::Restart(format!("{other:?}")),
                 }
             })?;
@@ -1914,6 +1980,21 @@ impl Hot {
 /// library built from the edited file can carry it
 fn only_adds(old: &str, new: &str) -> Option<Vec<String>> {
     crate::classify::why_not(old, new).ok()
+}
+
+/// Whether `new` adds or removes an item name relative to `old` (as opposed to only changing
+/// function bodies or the value/definition of an existing item).
+fn has_added_or_removed_item(old: &str, new: &str) -> bool {
+    let names = |t: &str| -> BTreeSet<String> {
+        huss_transform::items(t)
+            .into_iter()
+            .filter_map(|s| {
+                let (_, rest) = s.split_once('@')?;
+                (!rest.starts_with('x')).then(|| rest.to_string())
+            })
+            .collect()
+    };
+    names(old) != names(new)
 }
 
 /// Why an edit did not become a swap
@@ -2083,6 +2164,7 @@ fn run_with(args: &[String], build_only: bool) -> Result<ExitCode, HotError> {
         layout_names: BTreeMap::new(),
         splits: BTreeMap::new(),
         pkg_rebuilt: BTreeMap::new(),
+        stale_facades: BTreeSet::new(),
         asset_owners: BTreeSet::new(),
         changed_assets: BTreeSet::new(),
         needs_rebuild: false,
@@ -2856,5 +2938,16 @@ mod tests {
         let facade_using = "pub use sub::AVATAR;\npub fn f() -> f32 { AVATAR }\n";
         let stripped_using = without_use_lines(facade_using);
         assert!(mentions_word(&stripped_using, "AVATAR"));
+    }
+
+    #[test]
+    fn added_or_removed_item_distinguishes_new_exports_from_value_edits() {
+        let old = "// yawn:items 1111@c:SHARED 2222@f:existing\n";
+        let edited_const = "// yawn:items 9999@c:SHARED 2222@f:existing\n";
+        let added_fn = "// yawn:items 1111@c:SHARED 2222@f:existing 3333@f:render_hangman\n";
+        let removed_fn = "// yawn:items 1111@c:SHARED\n";
+        assert!(!has_added_or_removed_item(old, edited_const));
+        assert!(has_added_or_removed_item(old, added_fn));
+        assert!(has_added_or_removed_item(old, removed_fn));
     }
 }
