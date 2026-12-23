@@ -124,10 +124,7 @@ pub fn compile(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> Com
     let outcome = compile_groups(argv, r, rustc);
     if !r.release
         && !matches!(outcome, Outcome::Split { .. })
-        && let Some(root) = argv.iter().enumerate().skip(1).find_map(|(i, a)| {
-            (a.ends_with(".rs") && !a.starts_with('-') && !matches!(argv[i - 1].as_str(), "--extern" | "-L"))
-                .then(|| PathBuf::from(a))
-        })
+        && let Some(root) = root_of(argv)
         && let Ok(mut text) = std::fs::read_to_string(&root)
         && !text.ends_with(START)
     {
@@ -141,10 +138,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     if !enabled() {
         return Outcome::Whole;
     }
-    let Some(root) = argv.iter().enumerate().skip(1).find_map(|(i, a)| {
-        (a.ends_with(".rs") && !a.starts_with('-') && !matches!(argv[i - 1].as_str(), "--extern" | "-L"))
-            .then(|| PathBuf::from(a))
-    }) else {
+    let Some(root) = root_of(argv) else {
         return Outcome::Whole;
     };
     let bin = argv.windows(2).any(|w| w[0] == "--crate-type" && w[1] == "bin");
@@ -380,16 +374,15 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     Outcome::Split { argv: named, groups: groups.iter().map(|c| jobs[&c.name].0.clone()).collect() }
 }
 
-/// What rustc says about the files of a crate that the splitter could not read, when it is a
-/// mistake in the syntax: the splitter reads less than rustc does, so anything else is left to the
-/// build of the whole crate
-fn syntax_errors(argv: &[String], root: &Path, r: &Rewritten, rustc: &(dyn Fn(&[String]) -> Command + Sync)) -> Vec<String> {
+/// The errors rustc has for the whole crate when it stops after `stage`, one JSON object a line. No
+/// code is generated and no types are checked, so it takes a fraction of the memory of a build
+fn errors_until(stage: &str, argv: &[String], root: &Path, rustc: &(dyn Fn(&[String]) -> Command + Sync)) -> Vec<String> {
     let mut check = vec![argv[0].clone(), root.to_string_lossy().into_owned()];
     let mut i = 1;
     while i < argv.len() {
         let a = argv[i].as_str();
         let pair = matches!(a, "--crate-name" | "--crate-type" | "--cfg" | "--check-cfg" | "-L" | "--extern");
-        if a.starts_with("--edition") {
+        if a.starts_with("--edition") || a.starts_with("--json") && a.contains('=') {
             check.push(a.to_string());
         } else if pair && i + 1 < argv.len() {
             check.push(a.to_string());
@@ -398,16 +391,66 @@ fn syntax_errors(argv: &[String], root: &Path, r: &Rewritten, rustc: &(dyn Fn(&[
         }
         i += 1;
     }
-    check.extend(["--error-format=json".into(), "-Zunpretty=ast-tree,expanded".into()]);
-    let Ok(out) = rustc(&check).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).output() else {
+    check.extend(["--error-format=json".into(), format!("-Zunpretty={stage}")]);
+    let Ok(out) = rustc(&check).stdout(Stdio::null()).stderr(Stdio::piped()).output() else {
         return Vec::new();
     };
-    let mut found = Vec::new();
-    for line in String::from_utf8_lossy(&out.stderr).lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if v["level"] != "error" {
-            continue;
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|l| serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| v["level"] == "error"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The errors of a failed split that are mistakes in the code and not of the cut, so that building
+/// the crate whole would only find them again. `None` when the cut may be to blame
+pub fn own_errors(argv: &[String], held: &[String], rustc: &(dyn Fn(&[String]) -> Command + Sync)) -> Option<Vec<String>> {
+    let root = root_of(argv)?;
+    let names: Vec<String> = errors_until("hir", argv, &root, rustc).into_iter().filter(|l| code_of(l).is_some()).collect();
+    if !names.is_empty() {
+        return Some(names);
+    }
+    let prefix = format!("{}__", value(argv, "--crate-name")?);
+    held.iter().any(|l| is_missing_method(l, &prefix)).then(|| held.to_vec())
+}
+
+fn root_of(argv: &[String]) -> Option<PathBuf> {
+    argv.iter().enumerate().skip(1).find_map(|(i, a)| {
+        (a.ends_with(".rs") && !a.starts_with('-') && !matches!(argv[i - 1].as_str(), "--extern" | "-L"))
+            .then(|| PathBuf::from(a))
+    })
+}
+
+fn code_of(line: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    (v["level"] == "error").then(|| v["code"]["code"].as_str().map(str::to_string)).flatten()
+}
+
+/// A method that does not exist. One of a trait of the crate itself that is out of scope is left
+/// out: the cut may have lost its import
+fn is_missing_method(line: &str, prefix: &str) -> bool {
+    if code_of(line).as_deref() != Some("E0599") {
+        return false;
+    }
+    let v: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+    let mut help = String::new();
+    for c in v["children"].as_array().into_iter().flatten() {
+        help.push_str(c["message"].as_str().unwrap_or_default());
+        for s in c["spans"].as_array().into_iter().flatten() {
+            help.push_str(s["suggested_replacement"].as_str().unwrap_or_default());
         }
+        help.push('\n');
+    }
+    !(help.contains("in scope") && (help.contains("crate::") || help.contains(prefix)))
+}
+
+/// What rustc says about the files of a crate that the splitter could not read, when it is a
+/// mistake in the syntax: the splitter reads less than rustc does, so anything else is left to the
+/// build of the whole crate
+fn syntax_errors(argv: &[String], root: &Path, r: &Rewritten, rustc: &(dyn Fn(&[String]) -> Command + Sync)) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in errors_until("ast-tree,expanded", argv, root, rustc) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
         let message = v["message"].as_str().unwrap_or_default();
         let resolution = ["cannot find", "unresolved", "failed to resolve", "can't find crate", "could not find", "aborting due", "error: aborting"];
         if resolution.iter().any(|p| message.starts_with(p)) || message.starts_with("aborting") {
@@ -914,4 +957,22 @@ fn product_hash(rlib: &Path) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_missing_method;
+
+    fn error(code: &str, help: &str) -> String {
+        serde_json::json!({ "level": "error", "message": "m", "code": { "code": code }, "children": [{ "message": help, "spans": [] }] }).to_string()
+    }
+
+    #[test]
+    fn a_missing_method_is_a_mistake_unless_the_cut_lost_a_trait() {
+        assert!(is_missing_method(&error("E0599", ""), "app__"));
+        assert!(is_missing_method(&error("E0599", "trait `StreamExt` is implemented but not in scope: use futures::StreamExt;"), "app__"));
+        assert!(!is_missing_method(&error("E0599", "trait `Local` is implemented but not in scope: use crate::a::Local;"), "app__"));
+        assert!(!is_missing_method(&error("E0599", "trait `Local` is implemented but not in scope: use app__a::Local;"), "app__"));
+        assert!(!is_missing_method(&error("E0432", ""), "app__"));
+    }
 }

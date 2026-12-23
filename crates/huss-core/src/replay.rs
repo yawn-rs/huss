@@ -118,7 +118,15 @@ pub fn shim() -> Option<ExitCode> {
                 if attempts <= 20 && hot.exclude(&held) {
                     continue;
                 }
+                // the whole crate in one rustc can take all the memory there is, so it is not built
+                // only to find a mistake of the code again
+                if let Some(errors) = crate::split::own_errors(&argv, &held, &rustc_command) {
+                    held = errors;
+                    split_user_error = true;
+                    break false;
+                }
                 if crate::split::turn_off(&hot, &held) {
+                    eprintln!("huss: {} did not come apart, building it whole, which takes more memory", hot.pkg);
                     attempts = 0;
                     turned_off = true;
                     continue;
