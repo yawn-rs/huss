@@ -144,6 +144,20 @@ impl<'a> Elf<'a> {
     }
 }
 
+/// Where the section headers are: (offset, size of one, how many, index of the one with the names).
+/// Past 65279 sections the header has no room for the last two, and the first section holds them
+fn section_table(e: &Elf) -> Option<(usize, usize, usize, usize)> {
+    let (shoff, shentsize) = (e.u64(0x28)?, e.u16(0x3a)?);
+    let (mut shnum, mut shstrndx) = (e.u16(0x3c)?, e.u16(0x3e)?);
+    if shnum == 0 && shoff != 0 {
+        shnum = e.u64(shoff + 0x20)?;
+    }
+    if shstrndx == 0xffff {
+        shstrndx = e.u32(shoff + 0x28)?;
+    }
+    Some((shoff, shentsize, shnum, shstrndx))
+}
+
 /// Walks the symbols of a 64 bit ELF object; with `rewrite` the mutable statics become undefined
 pub fn elf_symbols(d: &mut [u8], rewrite: bool, known: Option<&BTreeSet<String>>) -> Option<Scan> {
     elf_symbols_inner(d, rewrite, known, false)
@@ -159,8 +173,7 @@ fn elf_symbols_inner(
         return None;
     }
     let (shoff, shentsize, shnum, shstrndx) = {
-        let e = Elf { d };
-        (e.u64(0x28)?, e.u16(0x3a)?, e.u16(0x3c)?, e.u16(0x3e)?)
+        section_table(&Elf { d })?
     };
     let header = |i: usize| shoff + i * shentsize;
     let mut sections = Vec::new();
@@ -184,15 +197,21 @@ fn elf_symbols_inner(
     let mut hides = Vec::new();
     let mut has_new_tl = false;
     let mut huss_tl_globals: Vec<(usize, String)> = Vec::new();
-    for (_, kind, offset, size, link) in sections.iter().filter(|s| s.1 == 2) {
-        let _ = kind;
+    for (table, (_, _, offset, size, link)) in sections.iter().enumerate().filter(|(_, s)| s.1 == 2) {
         let e = Elf { d };
         let strtab = sections.get(*link)?.2;
+        // the section indexes that don't fit in a symbol
+        let wide = sections.iter().find(|s| s.1 == 18 && s.4 == table).map(|s| s.2);
         for i in 1..size / 24 {
             let at = offset + i * 24;
             let name = e.u32(at)?;
             let info = *d.get(at + 4)?;
-            let shndx = e.u16(at + 6)?;
+            let shndx = match e.u16(at + 6)? {
+                0xffff => e.u32(wide? + i * 4)?,
+                // absolute and common symbols are in no section
+                0xff00.. => usize::MAX,
+                n => n,
+            };
             let (bind, kind) = (info >> 4, info & 0xf);
             if matches!(kind, 3 | 4) || name == 0 {
                 continue;
@@ -205,7 +224,6 @@ fn elf_symbols_inner(
                     scan.unshareable_names.insert(n.clone());
                 }
                 if shndx != 0
-                    && shndx < 0xff00
                     && sections.get(shndx).is_some_and(|s| writable_segment(&s.0))
                     && kind == 1
                     && !is_registration(&n)
@@ -226,7 +244,7 @@ fn elf_symbols_inner(
                 } else if n.contains("__yawn_b") && kind == 2 {
                     exports.push(at);
                 }
-                if shndx < 0xff00 && sections.get(shndx).is_some_and(|s| writable_segment(&s.0)) {
+                if sections.get(shndx).is_some_and(|s| writable_segment(&s.0)) {
                     if kind == 6
                         || sections[shndx].0.starts_with(".tbss")
                         || sections[shndx].0.starts_with(".tdata")
@@ -272,7 +290,6 @@ fn elf_symbols_inner(
                     }
                 } else if kind == 1
                     && n.starts_with("__yawn_s_")
-                    && shndx < 0xff00
                     && sections.get(shndx).is_some_and(|s| s.0.starts_with(".data.rel.ro"))
                 {
                     let new_here = known.is_some_and(|k| !k.contains(&n));
@@ -368,14 +385,8 @@ pub fn elf_hide_defined(d: &mut [u8], host_funcs: &BTreeSet<String>) {
     if d.get(..4) != Some(b"\x7fELF") || d.get(4) != Some(&2) {
         return;
     }
-    let (shoff, shentsize, shnum, shstrndx) = {
-        let e = Elf { d };
-        let (Some(a), Some(b), Some(c), Some(s)) =
-            (e.u64(0x28), e.u16(0x3a), e.u16(0x3c), e.u16(0x3e))
-        else {
-            return;
-        };
-        (a, b, c, s)
+    let Some((shoff, shentsize, shnum, shstrndx)) = section_table(&Elf { d }) else {
+        return;
     };
     let mut symtabs = Vec::new();
     let mut undef_patches = Vec::new();
@@ -430,7 +441,7 @@ pub fn elf_hide_defined(d: &mut [u8], host_funcs: &BTreeSet<String>) {
                     continue;
                 }
                 let Some(shndx) = e.u16(at + 6) else { continue };
-                if shndx == 0 || shndx >= 0xff00 {
+                if shndx == 0 || (0xff00..0xffff).contains(&shndx) {
                     continue;
                 }
                 if matches!(kind, 1 | 2 | 6)
