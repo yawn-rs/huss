@@ -246,6 +246,62 @@ fn exclusions(pkg: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn file_hash(path: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::fs::read(path).unwrap_or_default().hash(&mut h);
+    h.finish()
+}
+
+/// The huss that is running: another one may rewrite a function that this one cannot
+fn tool_stamp() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Ok(meta) = std::env::current_exe().and_then(std::fs::metadata) {
+        meta.len().hash(&mut h);
+        meta.modified().ok().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Notes which sources the exclusions of a crate were found with
+fn stamp_exclusions(file: &Path, src_dir: &Path, all: &[String]) {
+    let mut text = format!("{}\n{}\n", tool_stamp(), src_dir.display());
+    for unit in all.iter().filter_map(|n| n.split_once('|')).map(|(unit, _)| unit).collect::<BTreeSet<_>>() {
+        text.push_str(&format!("{} {unit}\n", file_hash(&src_dir.join(unit))));
+    }
+    let _ = std::fs::write(file.with_extension("src"), text);
+}
+
+/// Forgets the exclusions in files that changed since, and keeps the others. Finding one again
+/// costs another compile of its crate
+fn prune_exclusions(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = e.path();
+        if file.extension().is_none_or(|x| x != "txt") {
+            continue;
+        }
+        let noted = std::fs::read_to_string(file.with_extension("src")).unwrap_or_default();
+        let mut lines = noted.lines();
+        let same_tool = lines.next().and_then(|l| l.parse::<u64>().ok()) == Some(tool_stamp());
+        let src_dir = PathBuf::from(lines.next().unwrap_or_default());
+        let valid: BTreeSet<&str> = lines
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(hash, unit)| same_tool && hash.parse() == Ok(file_hash(&src_dir.join(unit))))
+            .map(|(_, unit)| unit)
+            .collect();
+        let known = std::fs::read_to_string(&file).unwrap_or_default();
+        let kept: Vec<&str> =
+            known.lines().filter(|n| n.split_once('|').is_some_and(|(unit, _)| valid.contains(unit))).collect();
+        if kept.is_empty() {
+            let _ = std::fs::remove_file(file.with_extension("src"));
+            let _ = std::fs::remove_file(&file);
+        } else {
+            let _ = std::fs::write(&file, kept.join("\n"));
+        }
+    }
+}
+
 /// The functions an error of the mirror is about: the mirror names what it makes
 fn blamed(held: &[String], copy: &Path) -> Vec<String> {
     let mut out = Vec::new();
@@ -401,6 +457,7 @@ impl Rewritten {
         if std::fs::write(&file, all.join("\n")).is_err() {
             return false;
         }
+        stamp_exclusions(&file, &self.src_dir, &all);
         mirror_tree(&self.pkg, &self.root_file, &self.copy).is_ok()
     }
 }
@@ -2124,10 +2181,9 @@ fn run_with(args: &[String], build_only: bool) -> Result<ExitCode, HotError> {
         let names: Vec<String> = names.into_iter().collect();
         forget_fingerprints(&hot.join("target"), &names);
     }
-    // what a copy leaves out is found again when its crate is compiled; a crate that cargo finds
-    // fresh keeps what was found for it
+    // what a copy leaves out of a changed file is found again when its crate is compiled
     if !release && !lane.kept() {
-        let _ = std::fs::remove_dir_all(hot.join("exclude"));
+        prune_exclusions(&hot.join("exclude"));
     }
     let mut env = lane.env();
     env.push((DIR_ENV.into(), hot.to_string_lossy().into_owned()));
