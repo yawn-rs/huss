@@ -1823,15 +1823,16 @@ impl Hot {
                     }
                 }
                 for (dep, path) in rebuilt {
-                    if !ws_deps.contains(dep) {
-                        continue;
-                    }
+                    // also for the parts of another package: its new facade names them, and only the old ones are in its own directory
                     if let Some(dir) = path.parent() {
                         let l = format!("dependency={}", dir.display());
                         if !rec.argv.windows(2).any(|w| w[0] == "-L" && w[1] == l) {
                             rec.argv.push("-L".into());
                             rec.argv.push(l);
                         }
+                    }
+                    if !ws_deps.contains(dep) {
+                        continue;
                     }
                     let name = dep.replace('-', "_");
                     let mut found = false;
