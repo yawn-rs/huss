@@ -194,7 +194,7 @@ pub fn shim() -> Option<ExitCode> {
             }
             crate::hot::fix_depinfo(&argv, &hot.copy, &hot.src_dir);
             if !group_logs.is_empty() {
-                crate::split::depinfo(&argv, &hot.copy, &hot.src_dir);
+                crate::split::depinfo(&argv, &group_logs, &hot.copy, &hot.src_dir);
                 for g in &group_logs {
                     log_it(g);
                 }

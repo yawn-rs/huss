@@ -82,7 +82,7 @@ fn argv_for(base: &[String], root: &Path, name: &str, file: &Path, deps: &[(Stri
         i += 1;
     }
     out.extend(["--crate-name".into(), name.into(), "--crate-type".into(), "rlib".into()]);
-    out.push("--emit=metadata,link".into());
+    out.push("--emit=dep-info,metadata,link".into());
     out.push("--cap-lints=allow".into());
     // An optimized crate stays one unit: more would run local ThinLTO over them. Without optimization one unit only leaves
     // the large crates waiting for a single thread.
@@ -252,6 +252,18 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     let (tx, rx) = std::sync::mpsc::channel::<Step>();
     let mut running = 0usize;
     let sibling_names: BTreeSet<&str> = jobs.keys().map(String::as_str).collect();
+    // by content: a library built again from the same sources has a new date and the same metadata
+    let libraries: BTreeMap<&str, u64> = jobs
+        .values()
+        .flat_map(|(argv, _)| argv.windows(2))
+        .filter(|w| w[0] == "--extern")
+        .filter_map(|w| w[1].split_once('='))
+        .filter(|(name, _)| !sibling_names.contains(name.trim_start_matches("noprelude:")))
+        .map(|(_, path)| path)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|path| (path, product_hash(Path::new(path))))
+        .collect();
     let text_hash = |paths: &[PathBuf], extra: &[u64], argv: &[String]| -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -259,12 +271,10 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
         extra.hash(&mut h);
         for w in argv.windows(2) {
             if w[0] == "--extern"
-                && let Some((crate_name, path)) = w[1].split_once('=')
-                && !sibling_names.contains(crate_name.trim_start_matches("noprelude:"))
-                && let Ok(meta) = std::fs::metadata(path)
+                && let Some((_, path)) = w[1].split_once('=')
+                && let Some(library) = libraries.get(path)
             {
-                meta.len().hash(&mut h);
-                meta.modified().ok().hash(&mut h);
+                library.hash(&mut h);
             }
         }
         for p in paths {
@@ -309,7 +319,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
                     let stamp = out.with_extension("fp");
                     let fresh = out.is_file()
                         && out.with_extension("rmeta").is_file()
-                        && std::fs::read_to_string(&stamp).ok().and_then(|t| t.trim().parse::<u64>().ok()) == Some(key);
+                        && std::fs::read_to_string(&stamp).is_ok_and(|t| Some(t) == stamp_of(key, &out));
                     let tx = tx.clone();
                     running += 1;
                     scope.spawn(move || {
@@ -321,6 +331,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
                         // a build cut short must not leave the old stamp beside the new metadata
                         let _ = std::fs::remove_file(&stamp);
                         let began = std::time::Instant::now();
+                        let clock = std::time::SystemTime::now();
                         let mut cmd = rustc(&a);
                         // rustc says when the metadata is written, and the crates that wait for it start then
                         if a.iter().any(|f| f == "--error-format=json") {
@@ -361,8 +372,15 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
                                 let _ = writeln!(f, "{name} {:.2}", began.elapsed().as_secs_f32());
                             }
                         }
-                        if ok {
-                            let _ = std::fs::write(&stamp, key.to_string());
+                        // a file saved while rustc ran may have been read before that
+                        let settled = embedded(&out)
+                            .iter()
+                            .all(|p| std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t < clock));
+                        if ok
+                            && settled
+                            && let Some(text) = stamp_of(key, &out)
+                        {
+                            let _ = std::fs::write(&stamp, text);
                         }
                         if ok && !told {
                             let _ = tx.send(Step::Metadata(name.clone(), product_hash(&out)));
@@ -541,23 +559,31 @@ fn write_plan(r: &Rewritten, crates: &[huss_split::Crate], root: &Path, bin: boo
 
 /// The dependency file of the crate that names the others lists the files of the whole, so cargo
 /// notices when one of them changes
-pub fn depinfo(argv: &[String], copy: &Path, src_dir: &Path) {
+pub fn depinfo(argv: &[String], groups: &[Vec<String>], copy: &Path, src_dir: &Path) {
     let (Some(out), Some(name)) = (value(argv, "--out-dir"), value(argv, "--crate-name")) else { return };
     let mut files = Vec::new();
     crate::hot::collect_rs(copy, &mut files);
-    let files: Vec<PathBuf> =
+    for g in groups {
+        if let Some(part) = value(g, "--crate-name") {
+            files.extend(embedded(&Path::new(out).join(format!("lib{part}-huss.rlib"))));
+        }
+    }
+    let files: BTreeSet<PathBuf> =
         files.iter().map(|f| src_dir.join(f.strip_prefix(copy).unwrap_or(f))).collect();
     let Ok(rd) = std::fs::read_dir(out) else { return };
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with(&format!("{name}-"))
-            && n.ends_with(".d")
-            && let Ok(mut text) = std::fs::read_to_string(e.path())
-            && let Some(target) = text.lines().find_map(|l| l.split_once(": ").map(|(t, _)| t.to_string()))
+        // a program has no hash in its name
+        if (n.starts_with(&format!("{name}-")) && n.ends_with(".d") || n == format!("{name}.d"))
+            && let Ok(text) = std::fs::read_to_string(e.path())
         {
             let list: Vec<String> = files.iter().map(|f| f.to_string_lossy().replace(' ', "\\ ")).collect();
-            text.push_str(&format!("\n{target}: {}\n", list.join(" ")));
-            let _ = std::fs::write(e.path(), text);
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            // cargo reads the first list of the file and no other
+            if let Some(first) = lines.iter_mut().find(|l| !l.starts_with('#') && l.contains(": ")) {
+                *first = format!("{first} {}", list.join(" "));
+                let _ = std::fs::write(e.path(), lines.join("\n") + "\n");
+            }
         }
     }
 }
@@ -993,6 +1019,51 @@ pub fn template(
 
 /// A hash of what others are compiled against: the metadata when the crate left some apart, the
 /// library otherwise
+/// The files a crate of the split has inside it besides its code, `include_str!` and the like, from the dependency file
+/// rustc wrote beside `rlib`
+fn embedded(rlib: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(depfile(rlib)).unwrap_or_default();
+    // rustc gives every file a line of its own with nothing after the colon
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_suffix(':'))
+        .map(|l| PathBuf::from(l.replace("\\ ", " ")))
+        .filter(|p| p.extension().is_none_or(|x| x != "rs"))
+        .collect()
+}
+
+/// `libname-huss.rlib` has its dependency file in `name-huss.d`
+fn depfile(rlib: &Path) -> PathBuf {
+    let stem = rlib.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    rlib.with_file_name(format!("{}.d", stem.strip_prefix("lib").unwrap_or(&stem)))
+}
+
+/// What has to stay the same for a compiled crate to be used again: `key` for its code and arguments, and what rustc read
+/// besides them, the embedded files and the environment variables. `None` without the dependency file
+fn stamp_of(key: u64, rlib: &Path) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let text = std::fs::read_to_string(depfile(rlib)).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for name in text.lines().filter_map(|l| l.strip_prefix("# env-dep:")) {
+        let name = name.split_once('=').map_or(name, |(n, _)| n);
+        (name, std::env::var_os(name)).hash(&mut h);
+    }
+    let mut dirs = BTreeSet::new();
+    for p in embedded(rlib) {
+        p.hash(&mut h);
+        std::fs::read(&p).ok().hash(&mut h);
+        dirs.extend(p.ancestors().skip(1).take(2).map(Path::to_path_buf));
+    }
+    // a macro that embeds a directory, one level of folders deep, has to run again when a file is added to it
+    for dir in dirs {
+        let mut names: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+        names.retain(|n| !n.to_string_lossy().ends_with(".rs"));
+        names.sort();
+        names.hash(&mut h);
+    }
+    Some(format!("{key} {}", h.finish()))
+}
+
 fn product_hash(rlib: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let meta = rlib.with_extension("rmeta");
