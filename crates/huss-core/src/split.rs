@@ -39,7 +39,7 @@ fn hash(text: &str) -> u64 {
 }
 
 /// The command line of one crate of the split, made from the one cargo gave for the whole
-fn argv_for(base: &[String], root: &Path, name: &str, file: &Path, deps: &[(String, PathBuf)]) -> Vec<String> {
+fn argv_for(base: &[String], root: &Path, name: &str, file: &Path, deps: &[(String, PathBuf)], release: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < base.len() {
@@ -84,7 +84,12 @@ fn argv_for(base: &[String], root: &Path, name: &str, file: &Path, deps: &[(Stri
     out.extend(["--crate-name".into(), name.into(), "--crate-type".into(), "rlib".into()]);
     out.push("--emit=metadata,link".into());
     out.push("--cap-lints=allow".into());
-    out.extend(["-C".into(), "codegen-units=1".into()]);
+    // An optimized crate stays one unit: more would run local ThinLTO over them. Without optimization one unit only leaves
+    // the large crates waiting for a single thread.
+    let optimized = release
+        || base.windows(2).any(|w| w[0] == "-C" && w[1].strip_prefix("opt-level=").is_some_and(|level| level != "0"))
+        || base.iter().any(|a| a.strip_prefix("-Copt-level=").is_some_and(|level| level != "0"));
+    out.extend(["-C".into(), if optimized { "codegen-units=1" } else { "codegen-units=16" }.into()]);
     let meta = value(base, "-C")
         .filter(|v| v.starts_with("metadata="))
         .cloned()
@@ -195,7 +200,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     for c in &groups {
         // The metadata is all a crate needs of the others, and it is there long before their code
         let deps: Vec<(String, PathBuf)> = c.deps.iter().map(|d| (d.clone(), rlib(d).with_extension("rmeta"))).collect();
-        let built = argv_for(argv, &root, &c.name, &c.root_file, &deps);
+        let built = argv_for(argv, &root, &c.name, &c.root_file, &deps, r.release);
         if !r.release {
             let _ = std::fs::write(c.root_file.with_file_name("argv.txt"), built.join("\n"));
         }
