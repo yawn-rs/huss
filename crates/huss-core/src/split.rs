@@ -120,6 +120,13 @@ pub enum Outcome {
     Invalid(Vec<String>),
 }
 
+/// What the compile of one crate of the split reports
+enum Step {
+    /// Its metadata is written, with the hash of it: the crates that use it can start
+    Metadata(String, u64),
+    Done { name: String, ok: bool, signal: Option<i32>, lines: Vec<String> },
+}
+
 pub fn compile(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> Command + Sync)) -> Outcome {
     let outcome = compile_groups(argv, r, rustc);
     if !r.release
@@ -186,7 +193,8 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
     let facade = crates.iter().find(|c| c.is_root).expect("the crate that names the others");
     let mut jobs: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
     for c in &groups {
-        let deps: Vec<(String, PathBuf)> = c.deps.iter().map(|d| (d.clone(), rlib(d))).collect();
+        // The metadata is all a crate needs of the others, and it is there long before their code
+        let deps: Vec<(String, PathBuf)> = c.deps.iter().map(|d| (d.clone(), rlib(d).with_extension("rmeta"))).collect();
         let built = argv_for(argv, &root, &c.name, &c.root_file, &deps);
         if !r.release {
             let _ = std::fs::write(c.root_file.with_file_name("argv.txt"), built.join("\n"));
@@ -226,6 +234,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
             .collect()
     };
     let mut done: BTreeSet<String> = BTreeSet::new();
+    let mut readable: BTreeSet<String> = BTreeSet::new();
     let mut started: BTreeSet<String> = BTreeSet::new();
     let mut failed: Option<Vec<String>> = None;
     let mut killed: Option<i32> = None;
@@ -235,7 +244,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
-    let (tx, rx) = std::sync::mpsc::channel::<(String, bool, Option<i32>, Vec<String>, u64)>();
+    let (tx, rx) = std::sync::mpsc::channel::<Step>();
     let mut running = 0usize;
     let sibling_names: BTreeSet<&str> = jobs.keys().map(String::as_str).collect();
     let text_hash = |paths: &[PathBuf], extra: &[u64], argv: &[String]| -> u64 {
@@ -265,7 +274,7 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
                 let mut ready: Vec<String> = jobs
                     .iter()
                     .filter(|(n, (_, deps))| {
-                        !started.contains(*n) && deps.iter().all(|d| done.contains(d))
+                        !started.contains(*n) && deps.iter().all(|d| readable.contains(d))
                     })
                     .map(|(n, _)| n.clone())
                     .collect();
@@ -294,34 +303,53 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
                     let out = rlib(&name);
                     let stamp = out.with_extension("fp");
                     let fresh = out.is_file()
+                        && out.with_extension("rmeta").is_file()
                         && std::fs::read_to_string(&stamp).ok().and_then(|t| t.trim().parse::<u64>().ok()) == Some(key);
                     let tx = tx.clone();
                     running += 1;
                     scope.spawn(move || {
                         if fresh {
-                            let _ = tx.send((name, true, None, Vec::new(), product_hash(&out)));
+                            let _ = tx.send(Step::Metadata(name.clone(), product_hash(&out)));
+                            let _ = tx.send(Step::Done { name, ok: true, signal: None, lines: Vec::new() });
                             return;
                         }
+                        // a build cut short must not leave the old stamp beside the new metadata
+                        let _ = std::fs::remove_file(&stamp);
                         let began = std::time::Instant::now();
                         let mut cmd = rustc(&a);
+                        // rustc says when the metadata is written, and the crates that wait for it start then
+                        if a.iter().any(|f| f == "--error-format=json") {
+                            cmd.arg("--json=artifacts");
+                        }
                         cmd.stderr(Stdio::piped());
-                        let Ok(output) = cmd.output() else {
-                            let _ = tx.send((name, false, None, vec!["huss: cannot run rustc".to_string()], 0));
+                        let Ok(mut child) = cmd.spawn() else {
+                            let lines = vec!["huss: cannot run rustc".to_string()];
+                            let _ = tx.send(Step::Done { name, ok: false, signal: None, lines });
                             return;
                         };
+                        let mut lines: Vec<String> = Vec::new();
+                        let mut told = false;
+                        if let Some(err) = child.stderr.take() {
+                            use std::io::BufRead;
+                            for line in std::io::BufReader::new(err).split(b'\n').map_while(Result::ok) {
+                                let line = String::from_utf8_lossy(&line).into_owned();
+                                if !line.contains("\"artifact\"") {
+                                    lines.push(line);
+                                } else if !told && line.contains("\"emit\":\"metadata\"") {
+                                    told = true;
+                                    let _ = tx.send(Step::Metadata(name.clone(), product_hash(&out)));
+                                }
+                            }
+                        }
+                        let status = child.wait();
                         #[cfg(unix)]
-                        let sig = {
+                        let signal = {
                             use std::os::unix::process::ExitStatusExt;
-                            output.status.signal()
+                            status.as_ref().ok().and_then(|s| s.signal())
                         };
                         #[cfg(not(unix))]
-                        let sig: Option<i32> = None;
-                        let lines: Vec<String> = String::from_utf8_lossy(&output.stderr)
-                            .lines()
-                            .filter(|l| !l.contains("\"artifact\""))
-                            .map(str::to_string)
-                            .collect();
-                        let ok = output.status.success();
+                        let signal: Option<i32> = None;
+                        let ok = status.is_ok_and(|s| s.success());
                         if let Some(file) = std::env::var_os("HUSS_TIMES") {
                             use std::io::Write;
                             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
@@ -331,20 +359,30 @@ fn compile_groups(argv: &[String], r: &Rewritten, rustc: &(dyn Fn(&[String]) -> 
                         if ok {
                             let _ = std::fs::write(&stamp, key.to_string());
                         }
-                        let _ = tx.send((name, ok, sig, lines, if ok { product_hash(&out) } else { 0 }));
+                        if ok && !told {
+                            let _ = tx.send(Step::Metadata(name.clone(), product_hash(&out)));
+                        }
+                        let _ = tx.send(Step::Done { name, ok, signal, lines });
                     });
                 }
             }
             if running == 0 {
                 break;
             }
-            let Ok((name, ok, sig, lines, hash)) = rx.recv() else { break };
+            let (name, ok, sig, lines) = match rx.recv() {
+                Ok(Step::Metadata(name, hash)) => {
+                    product.insert(name.clone(), hash);
+                    readable.insert(name);
+                    continue;
+                }
+                Ok(Step::Done { name, ok, signal, lines }) => (name, ok, signal, lines),
+                Err(_) => break,
+            };
             running -= 1;
             if let Some(s) = sig {
                 killed = Some(s);
                 failed.get_or_insert_with(Vec::new);
             } else if ok {
-                product.insert(name.clone(), hash);
                 done.insert(name);
             } else {
                 failed.get_or_insert_with(Vec::new).extend(lines);
