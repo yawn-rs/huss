@@ -283,8 +283,11 @@ fn elf_symbols_inner(
                         // not export: a copy in the library is as good as the program's
                         let callsite = n.ends_with("__CALLSITE") || n.ends_with("___CALLSITE");
                         let inventory_reg = n.contains("9inventory") && n.ends_with("8REGISTRY");
+                        // the list `#[derive(Reflect)]` makes once per type: hidden, so it can't
+                        // be bound to from outside, and a second copy holds the same values
+                        let derived_types = n.ends_with("13DERIVED_TYPES");
                         scan.writable.insert(n.clone());
-                        if !new_here && !callsite && !inventory_reg && !keep_global_tls {
+                        if !new_here && !callsite && !inventory_reg && !derived_types && !keep_global_tls {
                             patches.push(at);
                         }
                     }

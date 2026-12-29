@@ -341,16 +341,81 @@ fn blamed(held: &[String], copy: &Path) -> Vec<String> {
                 rest = &rest[i + marker.len()..];
                 let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len());
                 if end > 0 {
-                    out.push(match &file {
-                        Some(f) => format!("{f}|{}", &rest[..end]),
-                        None => rest[..end].to_string(),
+                    let name = &rest[..end];
+                    // the error can be where the function is used (a future that is not `Send`):
+                    // then the file it points at is not the one that holds it
+                    let defines = file.as_ref().filter(|f| {
+                        std::fs::read_to_string(copy.join(f))
+                            .is_ok_and(|text| text.contains(&format!("fn {marker}{name}")))
+                    });
+                    out.push(match defines {
+                        Some(f) => format!("{f}|{name}"),
+                        None => name.to_string(),
                     });
                 }
             }
         }
     }
+    out.extend(not_send(held, copy));
     out.sort();
     out.dedup();
+    out
+}
+
+/// The replaceable async functions that a "future cannot be sent" error names: a body behind a
+/// boxed future is not `Send` for the callers that need it to be, and rustc names the function
+/// itself, without anything the mirror made
+fn not_send(held: &[String], copy: &Path) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for l in held.iter().filter(|l| l.contains("cannot be sent between threads")) {
+        for rest in l.split("async fn body of ").skip(1) {
+            let path = rest.split(['<', '(', '`', '}']).next().unwrap_or_default();
+            if let Some(name) = path.rsplit("::").next().filter(|n| !n.is_empty()) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let mut dirs = vec![copy.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs")
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                files.push((path, text));
+            }
+        }
+    }
+    // the function itself need not be a replaceable one: what it awaits can be, and rustc does not
+    // say which. So every replaceable async function of its module and those below is left out
+    let scopes: Vec<PathBuf> = files
+        .iter()
+        .filter(|(_, text)| {
+            names.iter().any(|n| text.contains(&format!("fn {n}(")) || text.contains(&format!("fn {n}<")))
+        })
+        .map(|(path, _)| match path.parent() {
+            Some(dir) if path.file_name().is_some_and(|f| f == "mod.rs") => dir.to_path_buf(),
+            _ => path.clone(),
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (path, text) in &files {
+        let Ok(file) = path.strip_prefix(copy) else { continue };
+        if !scopes.iter().any(|scope| path.starts_with(scope)) {
+            continue;
+        }
+        // an `impl Trait` return is boxed as well, and held over an `await` is no more `Send`
+        for marker in ["async fn __yawn_body_", "fn __yawn_boxed_"] {
+            for (at, _) in text.match_indices(marker) {
+                let name: String =
+                    text[at + marker.len()..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                out.push(format!("{}|{name}", file.display()));
+            }
+        }
+    }
     out
 }
 
@@ -419,10 +484,33 @@ fn mirror_tree(pkg: &str, root_file: &Path, copy: &Path) -> std::io::Result<Path
     Ok(copy.join(root_file.file_name().unwrap_or_default()))
 }
 
+/// Links what a package has beside its sources (images, shaders) to the same place beside their
+/// copy: an `include_bytes!` that goes up from a source file has to find it there too
+fn link_package_dirs(manifest_dir: &Path, sources: &Path, copy_of_package: &Path) {
+    let Some(sources) = sources.components().next() else { return };
+    let Ok(entries) = std::fs::read_dir(manifest_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if skipped(&text) || text.starts_with('.') || text.ends_with(".rs") || name == sources.as_os_str() {
+            continue;
+        }
+        let target = copy_of_package.join(&name);
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        let _ = std::fs::create_dir_all(copy_of_package);
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(entry.path(), target);
+    }
+}
+
 fn mirror_copy(hot: &Path, pkg: &str, manifest_dir: &Path, root_file: &Path) -> (PathBuf, PathBuf) {
     let src_dir = root_file.parent().unwrap_or(Path::new("."));
     let rel = src_dir.strip_prefix(manifest_dir).unwrap_or(Path::new(""));
-    (hot.join("mirror").join(pkg).join(rel), src_dir.to_path_buf())
+    let package = hot.join("mirror").join(pkg);
+    link_package_dirs(manifest_dir, rel, &package);
+    (package.join(rel), src_dir.to_path_buf())
 }
 
 /// When cargo runs `yawn` as rustc for a crate of the workspace: compiles a replaceable copy of its

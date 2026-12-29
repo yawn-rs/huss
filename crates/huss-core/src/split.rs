@@ -608,6 +608,10 @@ pub fn load_plans(hot: &Path) -> BTreeMap<String, Vec<Part>> {
             continue;
         }
         let Some(pkg) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        // a package that was built whole after all: its plan is left from the cut that did not compile
+        if hot.join("split-off").join(&pkg).exists() {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let Ok(v) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else { continue };
         let parts = v

@@ -388,10 +388,10 @@ impl Gen<'_> {
             if self.bin && path.is_empty() {
                 text = publicize_main(&text);
             }
-            let file = self.out.join(&self.names[k]).join(format!(
-                "own_{}.rs",
-                if path.is_empty() { "root".to_string() } else { sanitize(&path.join("_")) }
-            ));
+            let unit = if path.is_empty() { "root".to_string() } else { sanitize(&path.join("_")) };
+            // a directory of its own, so that what two modules embed under one name stays apart
+            let dir = self.out.join(&self.names[k]).join(&unit);
+            let file = dir.join(format!("own_{unit}.rs"));
             let mut full = text;
             full.push('\n');
             full.push_str(&self.synth(k, needed, used, path));
@@ -403,7 +403,10 @@ impl Gen<'_> {
                     }
                 }
             }
-            std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            if let Some(from) = m.file.parent() {
+                link_assets(from, &dir)?;
+            }
             write_if_changed(&file, &full)?;
             return Ok(Body::File(file));
         }
@@ -584,6 +587,37 @@ enum Body {
     Inline(String),
 }
 
+/// Links the files of `from` that are not Rust sources, and those of its directories, to the same
+/// places below `to`. A path a macro puts together for `include_bytes!` is read relative to the
+/// file it is in and can't be rewritten, so what it names has to be next to the copy too
+fn link_assets(from: &Path, to: &Path) -> Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(from) else { return Ok(()) };
+    for entry in entries.flatten() {
+        let (source, name) = (entry.path(), entry.file_name());
+        let hidden = name.to_string_lossy().starts_with('.');
+        let Ok(kind) = entry.file_type() else { continue };
+        if hidden || name == "target" || source.extension().is_some_and(|x| x == "rs") {
+            continue;
+        }
+        let target = to.join(&name);
+        if kind.is_dir() {
+            // a real directory: copies of sources may be written into it
+            link_assets(&source, &target)?;
+            continue;
+        }
+        if std::fs::read_link(&target).is_ok_and(|to| to == source) {
+            continue;
+        }
+        std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&target);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&source, &target).map_err(|e| e.to_string())?;
+        #[cfg(not(unix))]
+        std::fs::copy(&source, &target).map(|_| ()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn copy_tree(
     m: &Module,
     src_root: &Path,
@@ -605,6 +639,9 @@ fn copy_tree(
             }
         };
         if !copies.contains_key(&c.file) {
+            if let (Some(from), Some(to)) = (c.file.parent(), target.parent()) {
+                link_assets(from, to)?;
+            }
             let stamp = std::fs::metadata(&c.file).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
             let key = (c.file.clone(), target.clone());
             if let Some(stamp) = stamp

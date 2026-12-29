@@ -209,9 +209,13 @@ pub fn shim() -> Option<ExitCode> {
             return Some(ExitCode::FAILURE);
         }
         crate::hot::not_hot(&held);
-        let mut cmd = rustc_command(&original);
+        // the sources as they are, with what `rewrite` added after the arguments of cargo: the
+        // crates this one uses were built with the runtime and are only read with it
+        let mut whole = argv.clone();
+        whole[..original.len()].clone_from_slice(&original);
+        let mut cmd = rustc_command(&whole);
         let status = cmd.status();
-        log_it(&original);
+        log_it(&whole);
         return Some(match status {
             Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
             Err(e) => {

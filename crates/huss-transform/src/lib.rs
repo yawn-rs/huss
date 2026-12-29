@@ -522,7 +522,9 @@ fn shape(
                 let pinned = matches!(first.as_deref(), Some("Stream" | "Future"));
                 out.shown_ret = Some(ts.to_string());
                 out.boxer = if pinned { "::std::boxed::Box::pin" } else { "::std::boxed::Box::new" };
-                let life = if borrows(ts.clone()) { " + '_" } else { "" };
+                // a trait object takes one lifetime bound, and the function may name it already
+                let bounded = it.bounds.iter().any(|b| matches!(b, syn::TypeParamBound::Lifetime(_)));
+                let life = if !bounded && borrows(ts.clone()) { " + '_" } else { "" };
                 out.ret = if pinned {
                     format!("::std::pin::Pin<::std::boxed::Box<dyn {bounds}{life}>>")
                 } else {
@@ -553,6 +555,15 @@ fn shape(
     Some(out)
 }
 
+/// The type of the pointer to a replacement, with the types left to the compiler: it takes them
+/// from the call and from what the function returns. Written out, an elided lifetime often can't be
+/// said in a `fn` pointer type (a return that borrows from `&self`, a lifetime a path hides)
+fn pointer_type(shape: &Shape) -> String {
+    // nothing would say that a call never returns
+    let ret = if shape.ret == "!" { "!" } else { "_" };
+    format!("fn({}) -> {ret}", vec!["_"; shape.names.len()].join(", "))
+}
+
 fn wrapper(vis: &str, name: &str, shape: &Shape, tail: &str, call: &str) -> String {
     let args = shape
         .names
@@ -560,7 +571,11 @@ fn wrapper(vis: &str, name: &str, shape: &Shape, tail: &str, call: &str) -> Stri
         .map(|n| if n == "self" { "self".to_string() } else { n.clone() })
         .collect::<Vec<_>>()
         .join(", ");
-    let sig_ty = format!("fn({}) -> {}", shape.types.join(", "), shape.ret);
+    let sig_ty = if shape.shown_ret.is_some() {
+        format!("fn({}) -> {}", shape.types.join(", "), shape.ret)
+    } else {
+        pointer_type(shape)
+    };
     let body = format!("{call}({args})");
     if let Some(shown) = &shape.shown_ret {
         let boxed_name = format!("__yawn_boxed_{name}");
@@ -1231,7 +1246,7 @@ impl Work<'_> {
                 "{{ if let Some(__p) = {rt}::entry_raw(concat!(module_path!(), {key:?})) {{ let __f: {sig_ty} = unsafe {{ ::core::mem::transmute::<usize, {sig_ty}>(__p) }}; return {rt}::AssertSend(__f({args})).await; }} <{owner}>::{body}({args}).await }}"
             )
         } else {
-            let sig_ty = format!("fn({}) -> {ret}", shape.types.join(", "));
+            let sig_ty = pointer_type(&shape);
             format!(
                 "{{ if let Some(__p) = {rt}::entry_raw(concat!(module_path!(), {key:?})) {{ let __f: {sig_ty} = unsafe {{ ::core::mem::transmute::<usize, {sig_ty}>(__p) }}; return __f({args}); }} <{owner}>::{body}({args}) }}"
             )
@@ -1488,6 +1503,8 @@ impl Work<'_> {
         };
         let target = match (self_ty, is_async) {
             (Some(ty), true) => format!("<{ty}>::__yawn_boxed_{name}"),
+            // what is registered has to return what the pointer to it is read as: the box
+            (Some(ty), false) if shape.shown_ret.is_some() => format!("<{ty}>::__yawn_boxed_{name}"),
             (Some(ty), false) => format!("<{ty}>::{body_name}"),
             (None, true) => format!("__yawn_boxed_{name}"),
             (None, false) if shape.shown_ret.is_some() => format!("__yawn_boxed_{name}"),
@@ -1581,7 +1598,7 @@ fn includes_rewritten(text: &str, dir: &Path) -> Option<String> {
         rest = &rest[i + len..];
         let trimmed = rest.trim_start();
         let inner = trimmed.strip_prefix('(')?;
-        out.push_str(&rest[..rest.len() - trimmed.len() + 1]);
+        let open = &rest[..rest.len() - trimmed.len() + 1];
         let inner_trim = inner.trim_start();
         let mut lead = inner[..inner.len() - inner_trim.len()].to_string();
         let mut inner_trim = inner_trim;
@@ -1595,7 +1612,9 @@ fn includes_rewritten(text: &str, dir: &Path) -> Option<String> {
             inner_trim = r_trim;
             joined = true;
         }
-        let lit = inner_trim.strip_prefix('"')?;
+        // a path that is not written here (`$file` in a macro, `env!("OUT_DIR")`) stays as it is:
+        // the copy of the sources has the files beside it
+        let Some(lit) = inner_trim.strip_prefix('"') else { continue 'scan };
         let end = lit.find('"')?;
         let path = &lit[..end];
         if path.contains('\\') {
@@ -1605,6 +1624,7 @@ fn includes_rewritten(text: &str, dir: &Path) -> Option<String> {
         if !joined && !after.trim_start().starts_with(')') {
             return None;
         }
+        out.push_str(open);
         out.push_str(&lead);
         let full = if Path::new(path).is_absolute() {
             path.to_string()
@@ -2781,5 +2801,36 @@ mod patch_tests {
         let out = crate::transform(src, std::path::Path::new("."), "t").unwrap();
         let out = super::patch_parts(&out).unwrap();
         assert!(out.contains("__self : Box < A >"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod elision_tests {
+    #[test]
+    fn the_pointer_to_a_replacement_leaves_its_types_to_the_compiler() {
+        let src = "struct A; impl A { pub fn f(&self, p: &str) -> Option<&u8> { None } }\n";
+        let out = crate::transform(src, std::path::Path::new("."), "t").unwrap();
+        assert!(out.contains("transmute::<usize, fn(_, _) -> _>"), "{out}");
+    }
+
+    #[test]
+    fn an_impl_trait_return_with_a_lifetime_gets_no_second_one() {
+        let src = "struct A(Vec<u8>); impl A { pub fn f(&self) -> impl Iterator<Item = &u8> + '_ { self.0.iter() } }\n";
+        let out = crate::transform(src, std::path::Path::new("."), "t").unwrap();
+        assert!(!out.contains("'_ + '_"), "{out}");
+    }
+
+    #[test]
+    fn a_method_returning_impl_trait_registers_the_boxed_body() {
+        let src = "pub struct A(Vec<u8>); impl A { pub fn f(&self) -> impl Iterator<Item = &u8> { self.0.iter() } }\n";
+        let out = crate::transform(src, std::path::Path::new("."), "t").unwrap();
+        assert!(out.contains("<A>::__yawn_boxed_f as *const ()"), "{out}");
+    }
+
+    #[test]
+    fn an_include_of_a_macro_argument_keeps_the_file_replaceable() {
+        let src = "macro_rules! m { ($f:expr) => { include_bytes!($f) }; }\npub fn g() -> u8 { 1 }\n";
+        let out = crate::transform(src, std::path::Path::new("."), "t").unwrap();
+        assert!(out.contains("include_bytes!($f)") && out.contains("__yawn_body_g"), "{out}");
     }
 }
